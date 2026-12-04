@@ -1,5 +1,9 @@
 # Simulaciones
 
+> Código original de simulación DMC (CPU) desarrollado por **Antonio Sarsa**
+> (Universidad de Córdoba). Adaptación y aceleración en GPU con CUDA Fortran
+> realizada por **Blanca Romero Rodríguez** como Trabajo Fin de Grado en la
+> Universidad de Almería. Ver [Créditos](#créditos).
 ## Qué es DMC
 
 DMC (*Diffusion Monte Carlo*) es un método de simulación cuántica: se hace evolucionar
@@ -12,10 +16,12 @@ según esa energía, y se repite miles de veces hasta que el conjunto de la pobl
 converge. Es un cálculo con mucho paralelismo natural entre *walkers* — de ahí el
 interés de acelerarlo con GPU.
 
-Este repositorio recoge el trabajo de portar ese simulador (originalmente solo CPU) a
-CUDA Fortran para acelerarlo con GPUs NVIDIA. El histórico completo del desarrollo,
-fase a fase, está en las ramas `fase0-compilación` a `fase4-pruebas`; esta rama
-(`main`) contiene solo las dos versiones finales, listas para compilar y ejecutar.
+Este repositorio recoge el trabajo de portar ese simulador, desarrollado
+originalmente para CPU por Antonio Sarsa, a CUDA Fortran para acelerarlo con
+GPUs NVIDIA.
+El histórico completo del desarrollo,fase a fase, está en las ramas `fase0-compilación`
+a `fase4-pruebas`; esta rama (`main`) contiene solo las dos versiones finales, 
+listas para compilar y ejecutar.
 
 ## Diagramas interactivos
 
@@ -117,3 +123,15 @@ python3 -m venv venv
 
 Los detalles (uso, pruebas y seguridad) están en
 [`gui-visualizacion/README.md`](gui-visualizacion/README.md).
+
+
+## Créditos
+
+- **Código original de simulación (CPU):** Antonio Sarsa, Universidad de
+  Córdoba. Todo el código de `dmc-cpu/`, así como la física y los métodos
+  numéricos en los que se basa `dmc-hibrido/`, son obra suya.
+- **Adaptación a GPU:** Blanca Romero Rodríguez, Trabajo Fin de Grado,
+  Universidad de Almería (2026). Incluye el diseño e implementación del port
+  a CUDA Fortran, la comunicación CPU↔GPU, las optimizaciones de rendimiento,
+  la verificación frente a la versión CPU y la interfaz `gui-visualizacion/`.
+  
