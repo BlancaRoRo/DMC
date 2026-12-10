@@ -25,8 +25,9 @@ listas para compilar y ejecutar.
 
 ## Diagramas interactivos
 
-- **Árbol de llamadas de `dmc2`** (`fase1-transcripción`, portado método a método):
-  [ver diagrama](https://htmlpreview.github.io/?https://raw.githubusercontent.com/BlancaRoRo/DMC/fase1-transcripci%C3%B3n/docs-kernels/dmc2-call-graph.html)
+- **Árbol de llamadas de `dmc2`** (`main`, `docs-kernels/`): para cada método, dónde está
+  en `dmc-cpu/` y en `dmc-hibrido/` (versión acelerada) y si se calcula en double, float o mixta:
+  [ver diagrama](https://htmlpreview.github.io/?https://raw.githubusercontent.com/BlancaRoRo/DMC/main/docs-kernels/dmc2-call-graph.html)
 - **Pipeline CPU↔GPU de un paso DMC** (`fase3-optimización`, con la fusión de fases
   `k_fase_cd`/`k_fase_fgh` ya aplicada):
   [ver diagrama](https://htmlpreview.github.io/?https://raw.githubusercontent.com/BlancaRoRo/DMC/fase3-optimizaci%C3%B3n/arquitectura-lanzamiento/fusion-fases-cd-fgh/pipeline-cpu-gpu.html)
