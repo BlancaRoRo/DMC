@@ -343,10 +343,14 @@ function renderStatsCards(stats) {
   if (stats.poblacion_media) {
     chips.appendChild(chip("Población media", fmt(stats.poblacion_media.valor, 1) + " ± " + fmt(stats.poblacion_media.error, 1)));
   }
-  // "walkers finales" no se muestra: el binario imprime nwsim, que nunca se
-  // actualiza con la poblacion real (nwpaso) y siempre vale nwalkers
   if (stats.walkers_iniciales !== null) {
     chips.appendChild(chip("Walkers iniciales", String(stats.walkers_iniciales)));
+  }
+  // poblacion real al terminar: finwalkers (mmontecarlo.f90) imprime nwsim,
+  // que tras el DMC vale nwpaso. Ejecuciones de binarios anteriores a ese
+  // cambio imprimian siempre nwalkers aqui (igual que los iniciales)
+  if (stats.walkers_finales !== null) {
+    chips.appendChild(chip("Walkers finales", String(stats.walkers_finales)));
   }
   // tiempo real (de reloj) medido por el servidor, no el tiempo de CPU del binario
   if (stats.tiempo_real_s !== null) {

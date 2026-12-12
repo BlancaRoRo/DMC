@@ -1,0 +1,130 @@
+! Generadores de numeros aleatorios para la GPU, con un estado irn por walker.
+module mrand_gpu
+ implicit none
+ integer, private, parameter :: i4 = selected_int_kind(9)
+ integer, private, parameter :: i8 = selected_int_kind(15)
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+
+ real(kind=r8), private, parameter :: pi = 3.1415926535897930_r8
+
+contains
+
+! Numero aleatorio uniforme en (0,1) con el generador congruencial 1 (48 bits).
+attributes(host, device) subroutine rand1_gpu(rn, irn)
+  integer(kind=i8), intent (inout) :: irn
+  real(kind=r8), intent (out) :: rn
+
+  integer(kind=i8) :: mask24, mask48
+  real(kind=r8),  parameter :: twom48=2.0_r8**(-48)
+  integer(kind=i8),  parameter :: mult1 = 44485709377909_i8
+  integer(kind=i8) :: m11, m12
+  integer(kind=i8),  parameter :: iadd1 = 96309754297_i8
+  integer(kind=i8) :: is1,is2
+
+   mask24 = ishft(1_i8, 24_i8) - 1_i8
+   mask48 = ishft(1_i8, 48_i8) - 1_i8
+   m11 = iand(mult1,mask24)
+   m12 = iand(ishft(mult1,-24_i8),mask24)
+
+   is2=iand(ishft(irn,-24_i8),mask24)
+   is1=iand(irn,mask24)
+   irn=iand(ishft(iand(is1*m12+is2*m11,mask24),24_i8)+is1*m11+iadd1,mask48)
+   rn=ior(irn,1_i8)*twom48
+
+end subroutine rand1_gpu
+
+! Numero aleatorio uniforme en (0,1) con el generador congruencial 2; se usa para separar semillas.
+attributes(host, device) subroutine rand1p_gpu(rn, irn)
+  integer(kind=i8), intent (inout) :: irn
+  real(kind=r8), intent (out) :: rn
+
+  integer(kind=i8) :: mask24, mask48
+  real(kind=r8), parameter :: twom48=2.0_r8**(-48)
+  integer(kind=i8), parameter :: mult2 = 34522712143931_i8
+  integer(kind=i8) :: m21, m22
+  integer(kind=i8), parameter :: iadd2 = 55789347517_i8
+  integer(kind=i8) :: is1,is2
+
+   mask24 = ishft(1_i8, 24_i8) - 1_i8
+   mask48 = ishft(1_i8, 48_i8) - 1_i8
+   m21 = iand(mult2,mask24)
+   m22 = iand(ishft(mult2,-24_i8),mask24)
+
+   is2=iand(ishft(irn,-24_i8),mask24)
+   is1=iand(irn,mask24)
+   irn=iand(ishft(iand(is1*m22+is2*m21,mask24),24_i8)+is1*m21+iadd2,mask48)
+   rn=ior(irn,1_i8)*twom48
+
+end subroutine rand1p_gpu
+
+! Recorta una semilla a 48 bits.
+attributes(host, device) subroutine fijasemilla_gpu(irnin, irn)
+  integer(kind=i8), intent (in) :: irnin
+  integer(kind=i8), intent (out) :: irn
+  integer(kind=i8) :: mask48
+
+   mask48 = ishft(1_i8, 48_i8) - 1_i8
+   irn = iand(irnin, mask48)
+
+end subroutine fijasemilla_gpu
+
+! Numero aleatorio uniforme en (0,1) (llama a rand1_gpu).
+attributes(host, device) subroutine rn1_gpu(irn, rn)
+  integer(kind=i8), intent (inout) :: irn
+  real(kind=r8), intent (out) :: rn
+
+    call rand1_gpu(rn, irn)
+
+end subroutine rn1_gpu
+
+! Tres numeros aleatorios uniformes en (0,1).
+attributes(host, device) subroutine randv3_gpu(irn, rn3)
+  integer(kind=i8), intent (inout) :: irn
+  real(kind=r8), intent (out) :: rn3(3)
+
+    call rand1_gpu(rn3(1), irn)
+    call rand1_gpu(rn3(2), irn)
+    call rand1_gpu(rn3(3), irn)
+
+end subroutine randv3_gpu
+
+! Tres numeros aleatorios gaussianos de media 0 y varianza 1 (Box-Muller).
+attributes(host, device) subroutine gauss3_gpu(irn, gvar3)
+  integer(kind=i8), intent (inout) :: irn
+  real(kind=r8), intent (out) :: gvar3(3)
+  real(kind=r8) :: xl, arg, rn
+
+    call rand1_gpu(rn, irn)
+    arg = 2.0_r8*pi*rn
+    call rand1_gpu(rn, irn)
+    xl = sqrt(-2.0_r8*log(rn))
+    gvar3(1) = xl*sin(arg)
+    gvar3(2) = xl*cos(arg)
+    call rand1_gpu(rn, irn)
+    arg = 2.0_r8*pi*rn
+    call rand1_gpu(rn, irn)
+    xl = sqrt(-2.0_r8*log(rn))
+    gvar3(3) = xl*sin(arg)
+
+end subroutine gauss3_gpu
+
+! Kernel: semilla propia de cada walker, aplicando rand1p_gpu (iw-1) veces a la semilla maestra.
+attributes(global) subroutine k_split_seeds(n, irnin, seeds)
+  integer(kind=i4), value :: n
+  integer(kind=i8), value :: irnin
+  integer(kind=i8), device, intent (out) :: seeds(n)
+  integer(kind=i8) :: irn
+  real(kind=r8) :: rn
+  integer(kind=i4) :: i, iw
+
+  iw = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+  if (iw <= n) then
+    irn = irnin
+    do i = 1, iw-1
+      call rand1p_gpu(rn, irn)
+    enddo
+    seeds(iw) = irn
+  endif
+end subroutine k_split_seeds
+
+end module mrand_gpu

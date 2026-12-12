@@ -1,0 +1,67 @@
+! Parte He4-He4 (Jastrow) de la funcion de onda.
+module mder_wavefhe4
+ use mtipos, only: vec3
+ use mcuda_globals, only: nhe4
+
+ implicit none
+ integer, private, parameter :: i4 = selected_int_kind(9)
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+
+ real(kind=r8), parameter :: umax = 200.0_r8, umin = -200.0_r8
+
+ real(kind=r8), device :: phe4(3)
+
+contains
+
+! Factor de Jastrow He4-He4 de un walker, con su gradiente y su laplaciano para cada He4.
+attributes(host, device) subroutine wavef_derwavefhe4(atom, wfhe4, d1wf, d2wf)
+  type(vec3), intent (in)  :: atom(nhe4)
+  real(kind=r8), intent (out) :: wfhe4
+  type(vec3), intent (out) :: d1wf(nhe4)
+  real(kind=r8), intent (out) :: d2wf(nhe4)
+  type(vec3) :: rtemp
+  real(kind=r8) :: ujas,ujasp,ujass,rij,inv_rij
+  real(kind=r8) :: rij_log,rijp2,rijp2p1
+  integer(kind=i4) :: iatom,jatom
+
+  do iatom=1,nhe4
+    d1wf(iatom)%comp(:)=0.0_r8
+    d2wf(iatom)=0.0_r8
+  enddo
+
+  ujas=0.0_r8
+  do iatom=1,nhe4-1
+    do jatom=iatom+1,nhe4
+      rtemp%comp=atom(iatom)%comp-atom(jatom)%comp
+      rij=sqrt(dot_product(rtemp%comp,rtemp%comp))
+      inv_rij=1.0_r8/rij
+      rij_log = log(rij)
+
+      rijp2=exp(phe4(2)*rij_log)
+      ujas=ujas-phe4(1)/rijp2
+      ujas=ujas-phe4(3)*rij
+
+      rijp2p1=exp((phe4(2)+1.0_r8)*rij_log)
+      ujasp=phe4(1)*phe4(2)/rijp2p1
+      ujass=-(phe4(2)+1)*ujasp*inv_rij
+      ujasp=(ujasp-phe4(3))*inv_rij
+      d1wf(iatom)%comp(:)=d1wf(iatom)%comp(:)+ujasp*rtemp%comp(:)
+      d1wf(jatom)%comp(:)=d1wf(jatom)%comp(:)-ujasp*rtemp%comp(:)
+      d2wf(iatom)=d2wf(iatom)+ujass
+      d2wf(iatom)=d2wf(iatom)+2.0_r8*ujasp
+      d2wf(jatom)=d2wf(jatom)+ujass
+      d2wf(jatom)=d2wf(jatom)+2.0_r8*ujasp
+    enddo
+  enddo
+
+  ujas=min(ujas,umax)
+  ujas=max(ujas,umin)
+  wfhe4=exp(ujas)
+
+  do iatom=1,nhe4
+    d2wf(iatom)=d2wf(iatom)+dot_product(d1wf(iatom)%comp,d1wf(iatom)%comp)
+  enddo
+
+end subroutine wavef_derwavefhe4
+
+end module mder_wavefhe4

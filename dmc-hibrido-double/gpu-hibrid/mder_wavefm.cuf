@@ -1,0 +1,77 @@
+! Parte He4-He3 (Jastrow) de la funcion de onda; vacia con nhe3=0.
+module mder_wavefm
+ use mtipos, only: vec3
+ use mder_wavefx, only: nhe4, nhe3, ngatom
+
+ implicit none
+ integer, private, parameter :: i4 = selected_int_kind(9)
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+
+ real(kind=r8), device :: pmix(3)
+
+contains
+
+! Factor de Jastrow He4-He3 de un walker.
+attributes(host, device) subroutine wavefm(atom, wfm)
+  type(vec3), intent (in)  :: atom(ngatom)
+  real(kind=r8), intent (out) :: wfm
+  type(vec3) :: rtemp
+  real(kind=r8) :: ujas, rij
+  real(kind=r8) :: rij_log
+  integer(kind=i4) :: iatom, jatom, jhe3
+
+    ujas = 0.0_r8
+    do iatom = 1, nhe4
+      do jhe3 = 1, nhe3
+        jatom = nhe4 + jhe3
+        rtemp%comp = atom(iatom)%comp - atom(jatom)%comp
+        rij = sqrt(dot_product(rtemp%comp, rtemp%comp))
+        rij_log = log(rij)
+        ujas = ujas - pmix(1)/exp(pmix(2)*rij_log)
+        ujas = ujas - pmix(3)*rij
+      enddo
+    enddo
+
+    wfm = exp(ujas)
+
+end subroutine wavefm
+
+! Gradiente y laplaciano del factor de Jastrow He4-He3 para cada atomo.
+attributes(host, device) subroutine derwavefm(atom, d1wf, d2wf)
+  type(vec3), intent (in)  :: atom(ngatom)
+  type(vec3), intent (out) :: d1wf(ngatom)
+  real(kind=r8), intent (out) :: d2wf(ngatom)
+  type(vec3) :: rtemp
+  integer(kind=i4) :: iatom, jatom, jhe3
+  real(kind=r8) :: ujasp, ujass, rij
+  real(kind=r8) :: rij_log
+
+   do iatom=1,ngatom
+     d1wf(iatom)%comp(:)=0.0_r8
+     d2wf(iatom)=0.0_r8
+   enddo
+
+   do iatom=1,nhe4
+     do jhe3=1,nhe3
+         jatom=nhe4+jhe3
+         rtemp%comp=atom(iatom)%comp-atom(jatom)%comp
+         rij=sqrt(dot_product(rtemp%comp,rtemp%comp))
+         rij_log = log(rij)
+         ujasp=pmix(1)*pmix(2)/exp((pmix(2)+1.0_r8)*rij_log)
+         ujass=-(pmix(2)+1)*ujasp/rij
+         ujasp=(ujasp-pmix(3))/rij
+         d1wf(iatom)%comp(:)=d1wf(iatom)%comp(:)+ujasp*rtemp%comp(:)
+         d1wf(jatom)%comp(:)=d1wf(jatom)%comp(:)-ujasp*rtemp%comp(:)
+         d2wf(iatom)=d2wf(iatom)+ujass
+         d2wf(iatom)=d2wf(iatom)+2.0_r8*ujasp
+         d2wf(jatom)=d2wf(jatom)+ujass
+         d2wf(jatom)=d2wf(jatom)+2.0_r8*ujasp
+     enddo
+   enddo
+   do iatom=1,ngatom
+     d2wf(iatom)=d2wf(iatom)+dot_product(d1wf(iatom)%comp,d1wf(iatom)%comp)
+   enddo
+
+end subroutine derwavefm
+
+end module mder_wavefm

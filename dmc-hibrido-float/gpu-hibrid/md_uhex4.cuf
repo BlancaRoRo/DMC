@@ -1,0 +1,130 @@
+! Correlacion He4-impureza de la funcion de onda (desarrollo en polinomios de Legendre).
+module md_uhex4
+ use mtipos, only: vec3
+ use mlegendre_gpu, only: lmax_dev, &
+     calpleg_f => calplegd_float, calderpleg_f => calderplegd_float
+
+ implicit none
+ integer, private, parameter :: i4 = selected_int_kind(9)
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+
+ integer(kind=i4), device :: lxhe4
+ logical, device :: impurmol
+ real(kind=r8), device :: pxhe4(5,0:lmax_dev)
+
+contains
+
+! Como duhe4x, con la parte angular (Legendre) en precision simple y la radial en doble.
+attributes(host, device) subroutine duhe4x_float(rivec, smol, d1ux, d2ux, d1zux, d2zux)
+  type(vec3), intent (in) :: rivec,smol(3)
+  type(vec3), intent (out) :: d1ux
+  real(kind=r8), intent (out) :: d2ux
+  real(kind=r8), intent (out) :: d1zux(2),d2zux
+  real(kind=r8) :: rij,zpr_d
+  real(kind=r8) :: ulx,ulxp,ulxs
+  real(kind=r8) :: rijp2,rijp4
+  real(kind=r8) :: rij_log
+  real(kind=r8) :: inv_rij, inv_rij2, inv_rijp2
+  real(kind=4) :: rivec_f(3), smol_f(3,3)
+  real(kind=4) :: grz_f(3),grpl_f(3),grul_f(3)
+  real(kind=4) :: cth_f,zpr_f,grz2_f,lapz_f
+  real(kind=4) :: gpz_f(2),lpz_f,gpz2_f
+  real(kind=4) :: lapl_f
+  real(kind=4) :: pl_f(0:lmax_dev),d1pl_f(0:lmax_dev),d2pl_f(0:lmax_dev)
+  real(kind=4) :: ulx_f, ulxp_f, ulxs_f
+  integer(kind=i4) :: il, ic
+
+   rij=sqrt(dot_product(rivec%comp,rivec%comp))
+   inv_rij  = 1.0_r8/rij
+   inv_rij2 = inv_rij*inv_rij
+   rij_log = log(rij)
+
+   rivec_f = real(rivec%comp,4)
+   do ic=1,3
+     smol_f(:,ic) = real(smol(ic)%comp,4)
+   enddo
+
+   if(impurmol) then
+     zpr_d=dot_product(rivec%comp,smol(3)%comp)*inv_rij2
+     cth_f=real(zpr_d*rij,4)
+     zpr_f=real(zpr_d,4)
+     grz_f=(smol_f(:,3)-zpr_f*rivec_f)*real(inv_rij,4)
+     grz2_f=dot_product(grz_f,grz_f)
+     lapz_f=-2.0_4*zpr_f*real(inv_rij,4)
+     gpz_f(1)=-dot_product(rivec_f,smol_f(:,2))*real(inv_rij,4)
+     gpz_f(2)= dot_product(rivec_f,smol_f(:,1))*real(inv_rij,4)
+     gpz2_f=dot_product(gpz_f,gpz_f)
+     lpz_f=-cth_f-cth_f
+   else
+     cth_f=0.0_4
+     grz_f=0.0_4
+     grz2_f=0.0_4
+     lapz_f=0.0_4
+     gpz_f=0.0_4
+     lpz_f=0.0_4
+   endif
+   call calderpleg_f(lxhe4,cth_f,pl_f(0:lxhe4),d1pl_f(0:lxhe4),d2pl_f(0:lxhe4))
+   do il=1,lxhe4
+     pl_f(il)=1.0_4-pl_f(il)
+     d1pl_f(il)=-d1pl_f(il)
+     d2pl_f(il)=-d2pl_f(il)
+   enddo
+
+   d1ux%comp=0.0_r8
+   d2ux=0.0_r8
+   d1zux=0.0_r8
+   d2zux=0.0_r8
+   do il=0,lxhe4
+     rijp2=exp(pxhe4(2,il)*rij_log)
+     rijp4=exp(pxhe4(4,il)*rij_log)
+     inv_rijp2 = 1.0_r8/rijp2
+     ulx=  -pxhe4(1,il)*inv_rijp2                                &
+ &         -pxhe4(3,il)*rijp4-pxhe4(5,il)*rij_log
+     ulxp=( pxhe4(1,il)*pxhe4(2,il)*inv_rijp2                    &
+ &         -pxhe4(3,il)*pxhe4(4,il)*rijp4-pxhe4(5,il))*inv_rij
+     ulxs=(-pxhe4(1,il)*pxhe4(2,il)*(pxhe4(2,il)+1.0_r8)*inv_rijp2 &
+ &         -pxhe4(3,il)*pxhe4(4,il)*(pxhe4(4,il)-1.0_r8)*rijp4  &
+ &         +pxhe4(5,il))*inv_rij2
+     ulxs=ulxs+2.0_r8*ulxp*inv_rij
+     ulx_f=real(ulx,4)
+     ulxp_f=real(ulxp,4)
+     ulxs_f=real(ulxs,4)
+     grul_f=ulxp_f*real(inv_rij,4)*rivec_f
+     grpl_f=d1pl_f(il)*grz_f
+     lapl_f=lapz_f*d1pl_f(il)+grz2_f*d2pl_f(il)
+     d1ux%comp=d1ux%comp+real(pl_f(il)*grul_f,r8)
+     d1ux%comp=d1ux%comp+real(ulx_f*grpl_f,r8)
+     d2ux=d2ux+real(pl_f(il)*ulxs_f,r8)
+     d2ux=d2ux+real(ulx_f*lapl_f,r8)
+     d2ux=d2ux+real(2.0_4*dot_product(grul_f,grpl_f),r8)
+     d1zux(:)=d1zux(:)+real(ulx_f*d1pl_f(il)*gpz_f(:),r8)
+     d2zux=d2zux+real(ulx_f*(d1pl_f(il)*lpz_f+d2pl_f(il)*gpz2_f),r8)
+   enddo
+end subroutine duhe4x_float
+
+! Como uhe4x, calculada en precision simple.
+attributes(host, device) function uhe4x_float2(rij_f, cth_f)
+  real(kind=r8) :: uhe4x_float2
+  real(kind=4), intent (in) :: rij_f,cth_f
+  real(kind=4) :: pl_f(0:lmax_dev)
+  real(kind=4) :: ul_f, sum_f
+  real(kind=4) :: rij_hi_f
+  integer(kind=i4) :: il
+
+   call calpleg_f(lxhe4,cth_f,pl_f(0:lxhe4))
+   do il=1,lxhe4
+     pl_f(il)=1.0_4-pl_f(il)
+   enddo
+
+   rij_hi_f = log(rij_f)
+   sum_f=0.0_4
+   do il=0,lxhe4
+     ul_f=-real(pxhe4(1,il),4)/exp(real(pxhe4(2,il),4)*rij_hi_f)   &
+ &       -real(pxhe4(3,il),4)*exp(real(pxhe4(4,il),4)*rij_hi_f)    &
+ &       -real(pxhe4(5,il),4)*rij_hi_f
+     sum_f=sum_f+ul_f*pl_f(il)
+   enddo
+   uhe4x_float2 = real(sum_f, r8)
+end function uhe4x_float2
+
+end module md_uhex4

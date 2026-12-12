@@ -1,0 +1,113 @@
+! Correlacion He4-impureza de la funcion de onda (desarrollo en polinomios de Legendre).
+module md_uhex4
+ use mtipos, only: vec3
+ use mlegendre_gpu, only: lmax_dev, calpleg => calplegd, calderpleg => calderplegd
+
+ implicit none
+ integer, private, parameter :: i4 = selected_int_kind(9)
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+
+ integer(kind=i4), device :: lxhe4
+ logical, device :: impurmol
+ real(kind=r8), device :: pxhe4(5,0:lmax_dev)
+
+contains
+
+! Gradiente y laplaciano de la correlacion He4-impureza de un He, respecto a su posicion y a la orientacion de la molecula.
+attributes(host, device) subroutine duhe4x(rivec, smol, d1ux, d2ux, d1zux, d2zux)
+  type(vec3), intent (in) :: rivec,smol(3)
+  type(vec3), intent (out) :: d1ux
+  real(kind=r8), intent (out) :: d2ux
+  real(kind=r8), intent (out) :: d1zux(2),d2zux
+  type(vec3) :: grz,grpl,grul
+  real(kind=r8) :: rij,cth,zpr,grz2,lapz
+  real(kind=r8) :: gpz(2),lpz,gpz2
+  real(kind=r8) :: ulx,ulxp,ulxs,lapl
+  real(kind=r8) :: rijp2,rijp4
+  real(kind=r8) :: pl(0:lmax_dev),d1pl(0:lmax_dev),d2pl(0:lmax_dev)
+  integer(kind=i4) :: il
+  real(kind=r8) :: rij_log
+  real(kind=r8) :: inv_rij, inv_rij2, inv_rijp2
+
+   rij=sqrt(dot_product(rivec%comp,rivec%comp))
+   inv_rij  = 1.0_r8/rij
+   inv_rij2 = inv_rij*inv_rij
+   rij_log = log(rij)
+   if(impurmol) then
+     cth=dot_product(rivec%comp,smol(3)%comp)*inv_rij
+     zpr=cth*inv_rij
+     grz%comp=(smol(3)%comp-zpr*rivec%comp)*inv_rij
+     grz2=dot_product(grz%comp,grz%comp)
+     lapz=-2.0_r8*zpr*inv_rij
+     gpz(1)=-dot_product(rivec%comp,smol(2)%comp)*inv_rij
+     gpz(2)= dot_product(rivec%comp,smol(1)%comp)*inv_rij
+     gpz2=dot_product(gpz,gpz)
+     lpz=-cth-cth
+   else
+     cth=0.0_r8
+     grz%comp=0.0_r8
+     grz2=0.0_r8
+     lapz=0.0_r8
+     gpz=0.0_r8
+     lpz=0.0_r8
+   endif
+   call calderpleg(lxhe4,cth,pl(0:lxhe4),d1pl(0:lxhe4),d2pl(0:lxhe4))
+   do il=1,lxhe4
+     pl(il)=1.0_r8-pl(il)
+     d1pl(il)=-d1pl(il)
+     d2pl(il)=-d2pl(il)
+   enddo
+
+   d1ux%comp=0.0_r8
+   d2ux=0.0_r8
+   d1zux=0.0_r8
+   d2zux=0.0_r8
+   do il=0,lxhe4
+     rijp2=exp(pxhe4(2,il)*rij_log)
+     rijp4=exp(pxhe4(4,il)*rij_log)
+     inv_rijp2 = 1.0_r8/rijp2
+     ulx=  -pxhe4(1,il)*inv_rijp2                                &
+ &         -pxhe4(3,il)*rijp4-pxhe4(5,il)*rij_log
+     ulxp=( pxhe4(1,il)*pxhe4(2,il)*inv_rijp2                    &
+ &         -pxhe4(3,il)*pxhe4(4,il)*rijp4-pxhe4(5,il))*inv_rij
+     ulxs=(-pxhe4(1,il)*pxhe4(2,il)*(pxhe4(2,il)+1.0_r8)*inv_rijp2 &
+ &         -pxhe4(3,il)*pxhe4(4,il)*(pxhe4(4,il)-1.0_r8)*rijp4  &
+ &         +pxhe4(5,il))*inv_rij2
+     ulxs=ulxs+2.0_r8*ulxp*inv_rij
+     grul%comp=ulxp*inv_rij*rivec%comp
+     grpl%comp=d1pl(il)*grz%comp
+     lapl=lapz*d1pl(il)+grz2*d2pl(il)
+     d1ux%comp=d1ux%comp+pl(il)*grul%comp
+     d1ux%comp=d1ux%comp+ulx*grpl%comp
+     d2ux=d2ux+pl(il)*ulxs
+     d2ux=d2ux+ulx*lapl
+     d2ux=d2ux+2.0_r8*dot_product(grul%comp,grpl%comp)
+     d1zux(:)=d1zux(:)+ulx*d1pl(il)*gpz(:)
+     d2zux=d2zux+ulx*(d1pl(il)*lpz+d2pl(il)*gpz2)
+   enddo
+end subroutine duhe4x
+
+! Correlacion He4-impureza u(r, cos theta) de un He.
+attributes(host, device) function uhe4x(rij, cth)
+  real(kind=r8) :: uhe4x
+  real(kind=r8), intent (in) :: rij,cth
+  real(kind=r8) :: pl(0:lmax_dev)
+  real(kind=r8) :: ul
+  integer(kind=i4) :: il
+  real(kind=r8) :: rij_log
+
+   call calpleg(lxhe4,cth,pl(0:lxhe4))
+   do il=1,lxhe4
+     pl(il)=1.0_r8-pl(il)
+   enddo
+
+   rij_log = log(rij)
+   uhe4x=0.0_r8
+   do il=0,lxhe4
+     ul=-pxhe4(1,il)/exp(pxhe4(2,il)*rij_log)-pxhe4(3,il)*exp(pxhe4(4,il)*rij_log)  &
+ &      -pxhe4(5,il)*rij_log
+     uhe4x=uhe4x+ul*pl(il)
+   enddo
+end function uhe4x
+
+end module md_uhex4

@@ -1,0 +1,90 @@
+! Parte He-impureza de la funcion de onda.
+module mder_wavefx
+ use mtipos, only: vec3
+ use mcuda_globals, only: nhe4, nhe3, ngatom, natom, impureza
+ use md_uhex4, only: impurmol, duhe4x, uhe4x
+
+ implicit none
+ integer, private, parameter :: i4 = selected_int_kind(9)
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+
+contains
+
+! Factor He-impureza exp(sum u) de un walker.
+attributes(host, device) subroutine wavefx(atom, sprop3, wfx)
+  type (vec3), intent (in)  :: atom(natom)
+  type (vec3), intent (in)  :: sprop3
+  real (kind=r8), intent (out) :: wfx
+  type (vec3) :: rtemp
+  real (kind=r8) :: ujas
+  real (kind=r8) :: rij,cth
+  real (kind=r8) :: dnor
+  integer (kind=i4) :: jatom
+
+   if(impureza) then
+     cth=0.0_r8
+     ujas=0.0_r8
+     if(impurmol) dnor=sqrt(dot_product(sprop3%comp,sprop3%comp))
+     do jatom=1,nhe4
+       rtemp%comp=atom(jatom)%comp-atom(natom)%comp
+       rij=sqrt(dot_product(rtemp%comp,rtemp%comp))
+       if(impurmol) cth=dot_product(rtemp%comp,sprop3%comp)/(dnor*rij)
+       ujas=ujas+uhe4x(rij,cth)
+     enddo
+     wfx=exp(ujas)
+   else
+     wfx=1.0_r8
+   endif
+
+ end subroutine wavefx
+
+! Gradiente y laplaciano del factor He-impureza respecto a los atomos y a la orientacion de la molecula.
+attributes(host, device) subroutine derwavefx(atom, sprop, d1wf, d2wf, d1zwf, d2zwf)
+  type(vec3), intent (in)  :: atom(natom)
+  type(vec3), intent (in)  :: sprop(3)
+  type(vec3), intent (out)   :: d1wf(natom)
+  real(kind=r8), intent (out) :: d2wf(natom)
+  real(kind=r8), intent (out) :: d1zwf(2),d2zwf
+  type(vec3) :: d1ux
+  real(kind=r8) :: d2ux
+  real(kind=r8) :: d1zux(2),d2zux
+  type(vec3) :: rtemp,smol(3)
+  real(kind=r8) :: dnor, inv_dnor
+  integer(kind=i4) :: iatom,jatom
+  integer(kind=i4) :: ic
+
+   do iatom=1,natom
+     d1wf(iatom)%comp(:)=0.0_r8
+     d2wf(iatom)=0.0_r8
+   enddo
+   d1zwf=0.0_r8
+   d2zwf=0.0_r8
+   if(.not.impureza) return
+
+   if(impurmol) then
+     do ic=1,3
+       dnor=sqrt(dot_product(sprop(ic)%comp,sprop(ic)%comp))
+       inv_dnor=1.0_r8/dnor
+       smol(ic)%comp(:)=sprop(ic)%comp(:)*inv_dnor
+     enddo
+   endif
+
+   do jatom=1,nhe4
+     rtemp%comp=atom(jatom)%comp-atom(natom)%comp
+     call duhe4x(rtemp,smol,d1ux,d2ux,d1zux,d2zux)
+     d1wf(jatom)%comp(:)=d1ux%comp(:)
+     d1wf(natom)%comp(:)=d1wf(natom)%comp(:)-d1ux%comp(:)
+     d2wf(jatom)=d2ux
+     d2wf(natom)=d2wf(natom)+d2ux
+     d1zwf(:)=d1zwf(:)+d1zux(:)
+     d2zwf=d2zwf+d2zux
+   enddo
+
+   do iatom=1,natom
+     d2wf(iatom)=d2wf(iatom)+dot_product(d1wf(iatom)%comp,d1wf(iatom)%comp)
+   enddo
+   d2zwf=d2zwf+dot_product(d1zwf,d1zwf)
+
+ end subroutine derwavefx
+
+end module mder_wavefx

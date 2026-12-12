@@ -1,5 +1,5 @@
 """
-Interfaz web para compilar/ejecutar el pipeline DMC (dmc-hibrido, en la
+Interfaz web para compilar/ejecutar el pipeline DMC (dmc-hibrido-double, en la
 misma rama main del repositorio) y visualizar histogramas + la configuracion
 final de walkers. Fase 1: usa solo datos que el simulador ya produce (histogramas
 finales, conf.*.HH final) -- no toca el codigo Fortran/CUDA.
@@ -7,7 +7,7 @@ finales, conf.*.HH final) -- no toca el codigo Fortran/CUDA.
 Cada ejecucion corre en su propio directorio aislado bajo runs/, con la
 configuracion inicial (.HH) que se haya cargado en la interfaz, copiada
 con el nombre que abre el simulador; si no se carga ninguna, el simulador
-las genera -- nunca se lanza nada dentro de dmc-hibrido/, que solo se usa
+las genera -- nunca se lanza nada dentro de dmc-hibrido-double/, que solo se usa
 para compilar.
 """
 import glob
@@ -30,8 +30,9 @@ from werkzeug.exceptions import HTTPException
 APP_DIR = Path(__file__).resolve().parent
 REPO_ROOT = APP_DIR.parent
 # la interfaz vive en el repositorio DMC junto al simulador:
-# DMC/gui-visualizacion/ y DMC/dmc-hibrido/
-HIBRIDO_DIR = REPO_ROOT / "dmc-hibrido"
+# DMC/gui-visualizacion/ y DMC/dmc-hibrido-double/ (precision doble; la
+# version en precision simple, dmc-hibrido-float/, se elige en Ajustes)
+HIBRIDO_DIR = REPO_ROOT / "dmc-hibrido-double"
 # copia de la configuracion inicial que se guarda en cada ejecucion para
 # poder recargarla desde el historial (no empieza por "conf." para que no
 # se confunda con la configuracion final, ver run_final_config)
@@ -371,7 +372,7 @@ def _parse_valor_comentario(linea):
 #     He_dihydrogen construidos esta sesion) -- cambiarlo rompe los
 #     limites de esos arrays.
 #   - opcion debe ser 5 (dmc-gpu-pipeline): es la unica que ejecuta el
-#     pipeline GPU de la version final (dmc-hibrido). En las carpetas de
+#     pipeline GPU de la version final (dmc-hibrido-double). En las carpetas de
 #     desarrollo anteriores (hibrido_instrumentado) esa via era opcion=7.
 #   - lmax (impureza-He4/He3) cambia cuantos bloques de parametros
 #     tiene el fichero -- no es un simple cambio de valor.
@@ -787,7 +788,7 @@ def binary_status():
 
 
 def orden_de_compilacion(source_dir):
-    """La version final del simulador (dmc-hibrido en la rama main) se
+    """La version final del simulador (dmc-hibrido-double en la rama main) se
     compila con su Makefile; las carpetas de desarrollo anteriores
     (hibrido_instrumentado) traen compilar_pipeline.sh. Las dos generan
     BINARY_NAME. Devuelve la orden a ejecutar, o None si no hay ninguna."""
@@ -958,7 +959,11 @@ def run_simulation():
     # en tiempo de ejecucion por nombre -- no van compilados en el binario.
     # se cogen de binary_dir (no source_dir): si se apunta "Ejecutar" a un
     # binario ya compilado en otro sitio, sus .pot deben venir de ahi.
-    for potfile in binary_dir.glob("*.pot"):
+    # La version final los guarda en binary_dir/configuration/; las
+    # carpetas anteriores, directamente en binary_dir.
+    potfiles = (list((binary_dir / "configuration").glob("*.pot"))
+                or list(binary_dir.glob("*.pot")))
+    for potfile in potfiles:
         shutil.copy(potfile, run_dir / potfile.name)
 
     lanzar_run_en_segundo_plano(run_dir)

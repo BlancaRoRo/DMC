@@ -54,7 +54,7 @@ entre sí ni con el código fuente:
 | Servidor | **Python 3** con **Flask** (≥ 3.1) |
 | Interfaz | **HTML**, **CSS** y **JavaScript** sin *frameworks* |
 | Gráficas | **Plotly** 2.35.2, cargado desde CDN |
-| Simulador (`../dmc-hibrido/`) | **Fortran** y **CUDA Fortran**, compilado con `nvfortran` |
+| Simulador (`../dmc-hibrido-double/`) | **Fortran** y **CUDA Fortran**, compilado con `nvfortran` |
 
 El navegador y el servidor se comunican mediante una API HTTP que
 intercambia JSON. La salida de la compilación llega en directo mediante
@@ -70,7 +70,8 @@ simulador:
 ```
 DMC/
 ├── dmc-cpu/                    # versión original (CPU)
-├── dmc-hibrido/                # versión acelerada (CPU+GPU), la que usa la interfaz
+├── dmc-hibrido-double/         # versión acelerada (CPU+GPU), precisión doble: la que usa la interfaz
+├── dmc-hibrido-float/          # versión acelerada con parte en precisión simple
 └── gui-visualizacion/
 ```
 
@@ -108,7 +109,7 @@ gui-visualizacion/
 ### Archivos necesarios
 
 No hay que descargar nada aparte: la versión final del simulador está en
-`../dmc-hibrido/`, en el mismo repositorio, y ya trae todo lo necesario.
+`../dmc-hibrido-double/`, en el mismo repositorio, y ya trae todo lo necesario.
 Nada más clonar, las rutas por defecto apuntan ahí:
 
 ```bash
@@ -127,14 +128,15 @@ absolutas) o elegir con el botón de examinar, que abre el selector de
 carpetas del escritorio (`zenity` si está instalado; si no, el de
 `tkinter`, que viene con Python). Si ese fichero no existe (como ocurre nada más
 clonar), se usan los valores por defecto: las dos primeras apuntan a
-`../dmc-hibrido` y la tercera a `runs/`. Para volver a los valores por
+`../dmc-hibrido-double` y la tercera a `runs/`. Para volver a los valores por
 defecto basta con borrar `settings.json`.
 
 - **Carpeta con los ficheros a compilar:** la que contiene el `Makefile`
   y el código fuente. También se aceptan las carpetas de desarrollo
   anteriores, que se compilan con `compilar_pipeline.sh`.
 - **Carpeta donde está el binario compilado:** la que contiene
-  `qmccluster_pipeline` y los `*.pot`. Normalmente es la misma que la
+  `qmccluster_pipeline`; los `*.pot` se buscan en su subcarpeta
+  `configuration/` y, si no hay, en la propia carpeta. Normalmente es la misma que la
   anterior, porque la compilación deja ahí el binario. Los `conf.*` de
   esta carpeta no se usan: la configuración inicial se carga en la
   interfaz (ver más abajo).

@@ -1,0 +1,416 @@
+! mwavefhe3.cuf
+!
+! Funciones de onda de helio-3 (version GPU, CUDA Fortran) sacadas de
+! dmc-hibrido. Se guardan aqui, fuera del codigo de produccion, porque
+! dmc-hibrido esta disenado para gotas de He4 puro: en la parte GPU
+! nhe3 es un PARAMETER fijo a 0 (mcuda_globals.cuf), asi que estas
+! rutinas nunca hacian nada (todos sus bucles daban 0 vueltas y
+! wavefhe3 devolvia siempre 1).
+!
+! Procedencia (copiadas sin cambios de codigo):
+!   - wavef_mod.cuf (modulo mwavef_gpu, hoy der_wavefm_mod.cuf / der_wavefm):
+!     getcm, slaterdet_trivial,
+!     wavefhe3, k_wavefhe3 y las variables device phe3, nhe3up,
+!     nhe3dw, mhe4, mhe3, mx, umax, umin.
+!   - derananum_mod.cuf (modulo mderananum, ya eliminado): derwavefhe3.
+!   - der_wavefx_mod.cuf (modulo der_wavefx): duhe3x, uhe3x, k_duhe3x,
+!     k_uhe3x y las variables device lxhe3, pxhe3.
+!   - mlegendre_gpu.cuf (modulo mlegendre_gpu): calplegd, calderplegd
+!     (en uhe3x/duhe3x se llaman por su nombre real; antes con el alias
+!     calpleg/calderpleg).
+! No existe ningun kernel k_derwavefhe3 (tampoco existia en el
+! codigo original).
+!
+! Las versiones de CPU (mwavef.f90: wavefhe3, derwavefhe3, getcm) NO se
+! han movido: siguen en dmc-cpu y dmc-hibrido para las opciones 0-4.
+!
+! Para volver a usar este modulo en dmc-hibrido haria falta, como minimo:
+!   1. nhe3 variable en mcuda_globals.cuf (ver el comentario de ese
+!      archivo) y sincronizarla en msync_gpu.cuf.
+!   2. Copiar phe3, nhe3up, nhe3dw, mhe4, mhe3, mx, lxhe3 y pxhe3 desde mparametros en
+!      msync_gpu.cuf (sincroniza_globales_gpu y
+!      sincroniza_constantes_gpu), como se hacia antes.
+!   3. Volver a llamar a wavefhe3/derwavefhe3 en k_derananum_resto_float2_t /
+!      k_derananum_join_t
+!      (derananum_split_mod.cuf), con sus arrays wfhe3_s, d1wfhe3_s,
+!      d2wfhe3_s en dmc2_pipeline.cuf, y los bucles de He3 de wavefx,
+!      wavefx_float, wavefx_float2 (uhe3x), derwavefx y derwavefx_float
+!      (duhe3x) en der_wavefx_mod.cuf.
+!   4. slaterdet_trivial solo es valida con nhe3up, nhe3dw <= 1 (ver su
+!      comentario).
+
+module mwavefhe3
+ use mtipos, only: vec3
+ use mparametros, only: nfermax
+ use der_wavefx, only: nhe4, nhe3, natom, impureza
+ use d_uhex4, only: impurmol
+ ! calplegd/calderplegd (Legendre en doble) estan definidas mas abajo en
+ ! este mismo modulo; de mlegendre_gpu solo hace falta lmax_dev.
+ use mlegendre_gpu, only: lmax_dev
+ use glibc_pow_mod, only: mypow_log, mypow_desde_log
+ use glibc_exp_mod, only: myexp
+
+ implicit none
+ integer, private, parameter :: i4 = selected_int_kind(9)
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+
+ ! umax/umin: PARAMETER de verdad en el original, igual que en
+ ! der_wavefhe4 -- no hace falta copia device.
+ real(kind=r8), parameter :: umax = 200.0_r8, umin = -200.0_r8
+
+ ! phe3: variable real de mparametros.f90 (publica, sin parameter),
+ ! mismo tratamiento que phe4/pxhe4. nhe3up/nhe3dw: idem, las calcula
+ ! mentradatos.f90 una vez a partir de nhe3 al leer in.mcv.
+ real(kind=r8), device :: phe3(4)
+ integer(kind=i4), device :: nhe3up, nhe3dw
+
+ ! mhe4, mhe3, mx: masas, variables reales de mparametros.f90, hacen
+ ! falta para getcm (el centro de masas que usa wavefhe3).
+ real(kind=r8), device :: mhe4, mhe3, mx
+
+ ! lxhe3/pxhe3: analogas a lxhe4/pxhe4 pero para el termino He3-impureza.
+ ! Movidas desde der_wavefx_mod.cuf; antes las copiaba msync_gpu.cuf
+ ! desde mparametros (lxhe3_real/pxhe3_real).
+ integer(kind=i4), device :: lxhe3
+ real(kind=r8), device :: pxhe3(5,0:lmax_dev)
+
+contains
+
+! ---- getcm: centro de masas, necesario para wavefhe3. Sin cambios de
+! fondo frente al original salvo recibir atom(natom) suelto en vez de w1. ----
+attributes(host, device) subroutine getcm(atom, rcm)
+  type(vec3), intent (in) :: atom(natom)
+  real(kind=r8), intent (out) :: rcm(3)
+  integer(kind=i4) :: iatom, ihe3
+
+    rcm = 0.0_r8
+    do iatom = 1, nhe4
+      rcm = rcm + mhe4*atom(iatom)%comp
+    enddo
+    do ihe3 = 1, nhe3
+      iatom = nhe4 + ihe3
+      rcm = rcm + mhe3*atom(iatom)%comp
+    enddo
+    if (impureza) then
+      rcm = rcm + mx*atom(natom)%comp
+      rcm = rcm / (nhe4*mhe4 + nhe3*mhe3 + mx)
+    else
+      rcm = rcm / (nhe4*mhe4 + nhe3*mhe3)
+    endif
+
+end subroutine getcm
+
+! ---- slaterdet, RECORTADA a la unica rama alcanzable en esta
+! simulacion (npart<=1): con nhe3=0 fijo, nhe3up=nhe3dw=0 siempre, y
+! slaterdet(0,...) en el original entra directo por
+! "if(npart.le.1) then slater=1.0; return endif" -- la rama que
+! construye la matriz y llama a det() (determinante NxN de
+! mlineal.f90, con pivotaje parcial y un array local de tamano
+! variable) NUNCA se ejecuta. A diferencia de wavefm/wavefhe3 (que son
+! baratas de portar enteras aunque den un resultado trivial), esa rama
+! es autentico codigo muerto -- mismo estatus que aziz_nuevo/vatomol/
+! azizgen en vpot -- y ademas cara de portar (determinante generico en
+! device). No se porta; se documenta aqui y en docs-kernels/wavef.md.
+! Si nhe3up o nhe3dw superasen 1 algun dia, esta rutina dejaria de ser
+! valida y habria que portar la matriz+det() de verdad. ----
+attributes(host, device) subroutine slaterdet_trivial(npart, slater)
+  integer(kind=i4), intent (in) :: npart
+  real(kind=r8), intent (out) :: slater
+
+    slater = 1.0_r8
+
+end subroutine slaterdet_trivial
+
+! ---- wavefhe3: parte Jastrow (rb + los dos bucles pairwise) portada
+! entera -- misma forma que wavefm, sin numerica complicada. rb(3,n)
+! era un array local de tamano nhe3 (variable en tiempo de ejecucion)
+! en el original: se sustituye por un buffer de tamano fijo
+! 2*nfermax, reutilizando el mismo limite (nfermax=20, PARAMETER real
+! en mparametros.f90) que ya usa slaterdet en el original para su
+! propia matriz. El signoup/signodw del original (bookkeeping de
+! cruces de nodo del determinante) se omite aqui a proposito: con
+! slaterdet recortada a npart<=1 el signo es siempre +1, no aporta
+! nada mientras nhe3up/nhe3dw<=1; si algun dia hiciera falta el
+! determinante completo, habria que recuperarlos tambien. ----
+attributes(host, device) subroutine wavefhe3(atom, wfhe3)
+  type(vec3), intent (in) :: atom(natom)
+  real(kind=r8), intent (out) :: wfhe3
+  type(vec3) :: rtemp
+  real(kind=r8) :: rcm(3)
+  real(kind=r8) :: rb(3, 2*nfermax)
+  real(kind=r8) :: ujas, rij, etaij
+  real(kind=r8) :: slaterup, slaterdw
+  real(kind=r8) :: rij_hi, rij_lo
+  integer(kind=i4) :: iatom, jatom, ihe3, jhe3
+
+    call getcm(atom, rcm)
+
+    ! v3-cuda-optimizacion/derananum-split-concurrente: los 2 bucles de
+    ! abajo reescritos en terminos de nhe3 (parameter=0), mismo motivo
+    ! que wavefm/getcm mas arriba -- ver esa nota.
+    do ihe3 = 1, nhe3
+      iatom = nhe4 + ihe3
+      rb(:,ihe3) = atom(iatom)%comp - rcm(:)
+    enddo
+
+    ujas = 0.0_r8
+    do ihe3 = 1, nhe3-1
+      iatom = nhe4 + ihe3
+      do jhe3 = ihe3+1, nhe3
+        jatom = nhe4 + jhe3
+        rtemp%comp = atom(iatom)%comp - atom(jatom)%comp
+        rij = sqrt(dot_product(rtemp%comp, rtemp%comp))
+        call mypow_log(rij, rij_hi, rij_lo)
+        ujas = ujas - phe3(1)/mypow_desde_log(rij_hi,rij_lo,phe3(2))
+        etaij = phe3(4)/(rij*rij*rij)
+        rb(:,ihe3) = rb(:,ihe3) + etaij*rtemp%comp
+        rb(:,jhe3) = rb(:,jhe3) - etaij*rtemp%comp
+      enddo
+    enddo
+
+    do ihe3 = 1, nhe3-1
+      do jhe3 = ihe3+1, nhe3
+        rtemp%comp = rb(:,ihe3) - rb(:,jhe3)
+        ujas = ujas - phe3(3)*sqrt(dot_product(rtemp%comp, rtemp%comp))
+      enddo
+    enddo
+
+    call slaterdet_trivial(nhe3up, slaterup)
+    call slaterdet_trivial(nhe3dw, slaterdw)
+
+    ujas = min(ujas, umax)
+    ujas = max(ujas, umin)
+
+    wfhe3 = myexp(ujas) * slaterup * slaterdw
+
+end subroutine wavefhe3
+
+! ---- derwavefhe3: derivada NUMERICA (diferencias finitas centradas)
+! de wavefhe3 respecto a cada coordenada de cada atomo de He3. El
+! original perturba w1%atom(iatom) temporalmente y lo restaura al
+! salir, ademas de restaurar w1%lw%wfhe3 (que wavefhe3(w1) sobreescribe
+! como efecto secundario en cada llamada). Aqui, al usar la version ya
+! portada wavefhe3(atom,wfhe3) -- que devuelve el resultado en una
+! variable local, sin tocar ningun estado externo -- la restauracion
+! de wfhe3 ya no hace falta: no hay nada que ensuciar. Solo se
+! mantiene la restauracion de atom(iatom), que SI hace falta (las
+! llamadas siguientes de derananum vuelven a usar atom). El bucle
+! "ihe3=1,nhe3" no ejecuta ninguna iteracion con nhe3=0 -- d1wf/d2wf
+! son arrays de tamano nhe3 (vacios en ese caso). ----
+attributes(host, device) subroutine derwavefhe3(atom, wfhe3_0, d1wf, d2wf)
+  type(vec3), intent (inout) :: atom(natom)
+  real(kind=r8), intent (in) :: wfhe3_0
+  type(vec3), intent (out) :: d1wf(nhe3)
+  real(kind=r8), intent (out) :: d2wf(nhe3)
+  type(vec3) :: rtemp
+  real(kind=r8) :: wfmas, wfmen, dend1, dend2
+  real(kind=r8) :: sumd2
+  integer(kind=i4) :: ihe3, iatom, ic
+  real(kind=r8), parameter :: dx=1.d-3
+
+   dend1=2.0_r8*dx*wfhe3_0
+   dend2=dx**2*wfhe3_0
+
+   do ihe3=1,nhe3
+     iatom=nhe4+ihe3
+     rtemp%comp=atom(iatom)%comp
+     sumd2=0.0_r8
+     do ic=1,3
+       atom(iatom)%comp(ic)=rtemp%comp(ic)+dx
+       call wavefhe3(atom, wfmas)
+       atom(iatom)%comp(ic)=rtemp%comp(ic)-dx
+       call wavefhe3(atom, wfmen)
+       atom(iatom)%comp(ic)=rtemp%comp(ic)
+       d1wf(ihe3)%comp(ic)=(wfmas-wfmen)/dend1
+       sumd2=sumd2+(wfmas+wfmen-2.0_r8*wfhe3_0)
+     enddo
+     d2wf(ihe3)=sumd2/dend2
+   enddo
+
+end subroutine derwavefhe3
+
+! ---- kernel de prueba directa de wavefhe3 (un hilo = un walker). ----
+attributes(global) subroutine k_wavefhe3(n, atom, wfhe3_out)
+  integer(kind=i4), value :: n
+  type(vec3), device, intent (in) :: atom(natom,n)
+  real(kind=r8), device, intent (out) :: wfhe3_out(n)
+  integer(kind=i4) :: i
+
+  i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+  if (i <= n) then
+    call wavefhe3(atom(:,i), wfhe3_out(i))
+  endif
+end subroutine k_wavefhe3
+
+! ---- duhe3x: derivada del Jastrow He3-impureza. Movida desde
+! der_wavefx_mod.cuf (modulo der_wavefx), donde sigue uhe3x. Mismo patron
+! exacto que duhe4x (d_uhex4_mod.cuf), con lxhe3/pxhe3. ----
+attributes(host, device) subroutine duhe3x(rivec, smol, d1ux, d2ux, d1zux, d2zux)
+  type(vec3), intent (in) :: rivec, smol(3)
+  type(vec3), intent (out) :: d1ux
+  real(kind=r8), intent (out) :: d2ux
+  real(kind=r8), intent (out) :: d1zux(2), d2zux
+  type(vec3) :: grz, grpl, grul
+  real(kind=r8) :: rij,cth,zpr,grz2,lapz
+  real(kind=r8) :: gpz(2),lpz,gpz2
+  real(kind=r8) :: ulx,ulxp,ulxs,lapl
+  real(kind=r8) :: rijp2,rijp4
+  real(kind=r8) :: pl(0:lmax_dev),d1pl(0:lmax_dev),d2pl(0:lmax_dev)
+  integer(kind=i4) :: il
+  ! v3-cuda-optimizacion/optimizacion-mypow: mismo motivo que en
+  ! duhe4x (d_uhex4_mod.cuf) -- log(rij) no depende de il, se calcula
+  ! una vez fuera del bucle. duhe3x nunca se ejecuta en esta
+  ! simulacion (nhe3=0), pero se aplica igual por consistencia con
+  ! duhe4x y por si nhe3 dejase de ser 0 en el futuro.
+  real(kind=r8) :: rij_hi, rij_lo
+
+   rij=sqrt(dot_product(rivec%comp,rivec%comp))
+   call mypow_log(rij, rij_hi, rij_lo)
+   if(impurmol) then
+     cth=dot_product(rivec%comp,smol(3)%comp)/rij
+     zpr=cth/rij
+     grz%comp=(smol(3)%comp-zpr*rivec%comp)/rij
+     grz2=dot_product(grz%comp,grz%comp)
+     lapz=-2.0_r8*zpr/rij
+     gpz(1)=-dot_product(rivec%comp,smol(2)%comp)/rij
+     gpz(2)= dot_product(rivec%comp,smol(1)%comp)/rij
+     gpz2=dot_product(gpz,gpz)
+     lpz=-cth-cth
+   else
+     cth=0.0_r8
+     grz%comp=0.0_r8
+     grz2=0.0_r8
+     lapz=0.0_r8
+     gpz=0.0_r8
+     lpz=0.0_r8
+   endif
+
+   call calderplegd(lxhe3,cth,pl(0:lxhe3),d1pl(0:lxhe3),d2pl(0:lxhe3))
+   do il=1,lxhe3
+     pl(il)=1.0_r8-pl(il)
+     d1pl(il)=-d1pl(il)
+     d2pl(il)=-d2pl(il)
+   enddo
+
+   d1ux%comp=0.0_r8
+   d2ux=0.0_r8
+   d1zux=0.0_r8
+   d2zux=0.0_r8
+   do il=0,lxhe3
+     rijp2=mypow_desde_log(rij_hi,rij_lo,pxhe3(2,il))
+     rijp4=mypow_desde_log(rij_hi,rij_lo,pxhe3(4,il))
+     ulx=  -pxhe3(1,il)/rijp2                                   &
+ &         -pxhe3(3,il)*rijp4-pxhe3(5,il)*rij_hi
+     ulxp=( pxhe3(1,il)*pxhe3(2,il)/rijp2                       &
+ &         -pxhe3(3,il)*pxhe3(4,il)*rijp4-pxhe3(5,il))/rij
+     ulxs=(-pxhe3(1,il)*pxhe3(2,il)*(pxhe3(2,il)+1.0_r8)/rijp2  &
+ &         -pxhe3(3,il)*pxhe3(4,il)*(pxhe3(4,il)-1.0_r8)*rijp4  &
+ &         +pxhe3(5,il))/rij**2
+     ulxs=ulxs+2.0_r8*ulxp/rij
+     grul%comp=ulxp/rij*rivec%comp
+     grpl%comp=d1pl(il)*grz%comp
+     lapl=lapz*d1pl(il)+grz2*d2pl(il)
+     d1ux%comp=d1ux%comp+pl(il)*grul%comp
+     d1ux%comp=d1ux%comp+ulx*grpl%comp
+     d2ux=d2ux+pl(il)*ulxs
+     d2ux=d2ux+ulx*lapl
+     d2ux=d2ux+2.0_r8*dot_product(grul%comp,grpl%comp)
+     d1zux(:)=d1zux(:)+ulx*d1pl(il)*gpz(:)
+     d2zux=d2zux+ulx*(d1pl(il)*lpz+d2pl(il)*gpz2)
+   enddo
+
+end subroutine duhe3x
+
+! ---- kernel de prueba directa de duhe3x (movido desde der_wavefx_mod.cuf). ----
+attributes(global) subroutine k_duhe3x(n, rivec, smol, d1ux, d2ux, d1zux, d2zux)
+  integer(kind=i4), value :: n
+  type(vec3), device, intent (in)  :: rivec(n), smol(3)
+  type(vec3), device, intent (out) :: d1ux(n)
+  real(kind=r8), device, intent (out) :: d2ux(n)
+  real(kind=r8), device, intent (out) :: d1zux(2,n), d2zux(n)
+  integer(kind=i4) :: i
+
+  i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+  if (i <= n) then
+    call duhe3x(rivec(i), smol, d1ux(i), d2ux(i), d1zux(:,i), d2zux(i))
+  endif
+end subroutine k_duhe3x
+
+! ---- uhe3x: Jastrow He3-impureza. Movida desde der_wavefx_mod.cuf.
+! Mismo patron exacto que uhe4x (d_uhex4_mod.cuf), con lxhe3/pxhe3. ----
+attributes(host, device) function uhe3x(rij, cth)
+  real(kind=r8) :: uhe3x
+  real(kind=r8), intent (in) :: rij,cth
+  real(kind=r8) :: pl(0:lmax_dev)
+  real(kind=r8) :: ul
+  integer(kind=i4) :: il
+  real(kind=r8) :: rij_hi, rij_lo
+
+   call calplegd(lxhe3,cth,pl(0:lxhe3))
+   do il=1,lxhe3
+     pl(il)=1.0_r8-pl(il)
+   enddo
+
+   call mypow_log(rij, rij_hi, rij_lo)
+   uhe3x=0.0_r8
+   do il=0,lxhe3
+     ul=-pxhe3(1,il)/mypow_desde_log(rij_hi,rij_lo,pxhe3(2,il))-pxhe3(3,il)*mypow_desde_log(rij_hi,rij_lo,pxhe3(4,il))  &
+ &      -pxhe3(5,il)*rij_hi
+     uhe3x=uhe3x+ul*pl(il)
+   enddo
+
+end function uhe3x
+
+! ---- kernel de prueba directa de uhe3x (movido desde der_wavefx_mod.cuf). ----
+attributes(global) subroutine k_uhe3x(n, rij, cth, uhe3x_out)
+  integer(kind=i4), value :: n
+  real(kind=r8), device, intent (in)  :: rij(n), cth(n)
+  real(kind=r8), device, intent (out) :: uhe3x_out(n)
+  integer(kind=i4) :: i
+
+  i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+  if (i <= n) then
+    uhe3x_out(i) = uhe3x(rij(i), cth(i))
+  endif
+end subroutine k_uhe3x
+
+! ---- calplegd/calderplegd: polinomios de Legendre en doble precision,
+! movidos desde mlegendre_gpu.cuf (alli ya solo quedan las versiones
+! float que usa la produccion). Solo las usan uhe3x/duhe3x. ----
+ ! ---- version device/host de calpleg: MISMO cuerpo que mlegendre.f90 ----
+ attributes(host,device) subroutine calplegd(l, x, pl)
+  integer(kind=i4), intent(in) :: l
+  real(kind=r8), intent(in) :: x
+  real(kind=r8), intent(out) :: pl(0:l)
+  integer(kind=i4) :: il
+
+   pl(0) = 1.0_r8
+   if (l >= 1) pl(1) = x
+   do il = 1, l-1
+     pl(il+1) = ((2.0_r8*il+1.0_r8)*x*pl(il) - il*pl(il-1)) / (il+1.0_r8)
+   enddo
+
+ end subroutine calplegd
+
+ ! ---- version device/host de calderpleg: MISMO cuerpo que mlegendre.f90 ----
+ attributes(host,device) subroutine calderplegd(l, x, pl, d1pl, d2pl)
+  integer(kind=i4), intent(in) :: l
+  real(kind=r8), intent(in) :: x
+  real(kind=r8), intent(out) :: pl(0:l), d1pl(0:l), d2pl(0:l)
+  integer(kind=i4) :: il
+
+   pl(0) = 1.0_r8
+   if (l >= 1) pl(1) = x
+   d1pl(0) = 0.0_r8
+   if (l >= 1) d1pl(1) = 1.0_r8
+   d2pl(0) = 0.0_r8
+   if (l >= 1) d2pl(1) = 0.0_r8
+   do il = 1, l-1
+     pl(il+1)   = ((2.0_r8*il+1.0_r8)*x*pl(il) - il*pl(il-1)) / (il+1.0_r8)
+     d1pl(il+1) = (2.0_r8*il+1.0_r8)*pl(il) + d1pl(il-1)
+     d2pl(il+1) = (2.0_r8*il+1.0_r8)*d1pl(il) + d2pl(il-1)
+   enddo
+
+ end subroutine calderplegd
+
+end module mwavefhe3

@@ -1,0 +1,23 @@
+! Parametros de la simulacion que usan los kernels de la GPU (los rellena msync_gpu).
+module mcuda_globals
+ implicit none
+ integer, private, parameter :: i4 = selected_int_kind(9)
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+
+ integer(kind=i4), device :: natom, ngatom, nhe4
+ integer(kind=i4), parameter :: nhe3 = 0
+ logical, device :: impureza
+ logical, device :: impurfija, rotamol
+
+ integer(kind=i4), device :: opot
+ logical, device :: libre
+ integer(kind=i4), device :: ncmtras
+ real(kind=r8), device :: dtau, etrial
+ real(kind=r8), parameter :: ratio = 1.0d-7
+
+ real(kind=r8), device :: dhcm
+
+ real(kind=r8), device, allocatable :: hb2m(:)
+ real(kind=r8), device :: brot
+
+end module mcuda_globals

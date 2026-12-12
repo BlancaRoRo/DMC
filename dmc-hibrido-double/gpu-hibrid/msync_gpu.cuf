@@ -1,0 +1,64 @@
+! Copia a la GPU los parametros de la simulacion leidos en la CPU.
+module msync_gpu
+ use mparametros, only: natom_real => natom, ngatom_real => ngatom, &
+                         nhe4_real => nhe4, nhe3_real => nhe3, &
+                         impureza_real => impureza, &
+                         lxhe4_real => lxhe4, pxhe4_real => pxhe4, &
+                         impurmol_real => impurmol, &
+                         phe4_real => phe4, &
+                         pmix_real => pmix, &
+                         impurfija_real => impurfija, rotamol_real => rotamol, &
+                         opot_real => opot, libre_real => libre, &
+                         ncmtras_real => ncmtras, dtau_real => dtau, etrial_real => etrial, &
+                         hb2he4, hb2he3, hb2x, brot_real => brot
+ use mcuda_globals, only: natom, ngatom, nhe4, nhe3, impureza, impurfija, rotamol, &
+                          opot, libre, ncmtras, dtau, etrial, dhcm, hb2m, brot
+ use md_uhex4, only: lxhe4, pxhe4, impurmol
+ use mder_wavefhe4, only: phe4
+ use mder_wavefm, only: pmix
+
+ implicit none
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+
+contains
+
+! Copia a la GPU los parametros fijos de la simulacion (una vez, al empezar).
+ subroutine sincroniza_constantes_gpu
+  real(kind=r8) :: dhcm_cpu
+  common / datosbh / dhcm_cpu
+
+   natom    = natom_real
+   ngatom   = ngatom_real
+   nhe4     = nhe4_real
+   impureza = impureza_real
+   lxhe4    = lxhe4_real
+   pxhe4    = pxhe4_real
+   impurmol = impurmol_real
+   phe4     = phe4_real
+   pmix     = pmix_real
+   impurfija = impurfija_real
+   rotamol   = rotamol_real
+   opot      = opot_real
+   libre     = libre_real
+   ncmtras   = ncmtras_real
+   dtau      = dtau_real
+   dhcm      = dhcm_cpu
+
+   block
+     real(kind=r8) :: hb2m_h(natom_real)
+     hb2m_h(1:nhe4_real) = hb2he4
+     hb2m_h(nhe4_real+1:ngatom_real) = hb2he3
+     if (impureza_real) hb2m_h(natom_real) = hb2x
+     if (.not. allocated(hb2m)) allocate(hb2m(natom_real))
+     hb2m = hb2m_h
+   end block
+   brot = brot_real
+
+ end subroutine sincroniza_constantes_gpu
+
+! Copia a la GPU la energia de referencia etrial (en cada paso).
+ subroutine sincroniza_etrial_gpu
+   etrial = etrial_real
+ end subroutine sincroniza_etrial_gpu
+
+end module msync_gpu

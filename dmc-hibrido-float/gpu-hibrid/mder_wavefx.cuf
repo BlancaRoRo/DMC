@@ -1,0 +1,94 @@
+! Parte He-impureza de la funcion de onda.
+module mder_wavefx
+ use mtipos, only: vec3
+ use mcuda_globals, only: nhe4, nhe3, ngatom, natom, impureza
+ use md_uhex4, only: impurmol, duhe4x_float, uhe4x_float2
+
+ implicit none
+ integer, private, parameter :: i4 = selected_int_kind(9)
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+
+contains
+
+! Como wavefx, con las distancias y uhe4x en precision simple.
+attributes(host, device) subroutine wavefx_float2(atom, sprop3, dnor3_f, wfx)
+  type (vec3), intent (in)  :: atom(natom)
+  type (vec3), intent (in)  :: sprop3
+  real (kind=4), intent (in) :: dnor3_f
+  real (kind=r8), intent (out) :: wfx
+  real (kind=4) :: rtemp_f(3), sprop3_f(3)
+  real (kind=r8) :: ujas
+  real (kind=4) :: rij_f,cth_f
+  real (kind=4) :: dnor_f
+  integer (kind=i4) :: jatom
+
+   if(impureza) then
+     ujas=0.0_r8
+     sprop3_f = real(sprop3%comp,4)
+     if(impurmol) dnor_f=dnor3_f
+     do jatom=1,nhe4
+       rtemp_f=real(atom(jatom)%comp,4)-real(atom(natom)%comp,4)
+       rij_f=sqrt(dot_product(rtemp_f,rtemp_f))
+       cth_f=0.0_4
+       if(impurmol) cth_f=dot_product(rtemp_f,sprop3_f)/(dnor_f*rij_f)
+       ujas=ujas+uhe4x_float2(rij_f,cth_f)
+     enddo
+     wfx=exp(ujas)
+   else
+     wfx=1.0_r8
+   endif
+
+ end subroutine wavefx_float2
+
+! Como derwavefx, usando duhe4x_float; devuelve tambien el modulo del eje 3 (dnor3_f).
+attributes(host, device) subroutine derwavefx_float(atom, sprop, d1wf, d2wf, d1zwf, d2zwf, dnor3_f)
+  type(vec3), intent (in)  :: atom(natom)
+  type(vec3), intent (in)  :: sprop(3)
+  type(vec3), intent (out)   :: d1wf(natom)
+  real(kind=r8), intent (out) :: d2wf(natom)
+  real(kind=r8), intent (out) :: d1zwf(2),d2zwf
+  real(kind=4), intent (out) :: dnor3_f
+  type(vec3) :: d1ux
+  real(kind=r8) :: d2ux
+  real(kind=r8) :: d1zux(2),d2zux
+  type(vec3) :: rtemp,smol(3)
+  real(kind=r8) :: dnor, inv_dnor
+  integer(kind=i4) :: iatom,jatom
+  integer(kind=i4) :: ic
+
+   do iatom=1,natom
+     d1wf(iatom)%comp(:)=0.0_r8
+     d2wf(iatom)=0.0_r8
+   enddo
+   d1zwf=0.0_r8
+   d2zwf=0.0_r8
+   if(.not.impureza) return
+
+   if(impurmol) then
+     do ic=1,3
+       dnor=sqrt(dot_product(sprop(ic)%comp,sprop(ic)%comp))
+       inv_dnor=1.0_r8/dnor
+       smol(ic)%comp(:)=sprop(ic)%comp(:)*inv_dnor
+     enddo
+     dnor3_f=real(dnor,4)
+   endif
+
+   do jatom=1,nhe4
+     rtemp%comp=atom(jatom)%comp-atom(natom)%comp
+     call duhe4x_float(rtemp,smol,d1ux,d2ux,d1zux,d2zux)
+     d1wf(jatom)%comp(:)=d1ux%comp(:)
+     d1wf(natom)%comp(:)=d1wf(natom)%comp(:)-d1ux%comp(:)
+     d2wf(jatom)=d2ux
+     d2wf(natom)=d2wf(natom)+d2ux
+     d1zwf(:)=d1zwf(:)+d1zux(:)
+     d2zwf=d2zwf+d2zux
+   enddo
+
+   do iatom=1,natom
+     d2wf(iatom)=d2wf(iatom)+dot_product(d1wf(iatom)%comp,d1wf(iatom)%comp)
+   enddo
+   d2zwf=d2zwf+dot_product(d1zwf,d1zwf)
+
+ end subroutine derwavefx_float
+
+end module mder_wavefx

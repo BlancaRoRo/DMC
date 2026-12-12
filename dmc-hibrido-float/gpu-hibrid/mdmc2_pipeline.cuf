@@ -1,0 +1,540 @@
+! Paso DMC en la GPU: kernels del paso y grafo CUDA que los encadena.
+module mdmc2_pipeline
+ use cudafor
+ use mtipos, only: vec3
+ use mrota, only: rota
+ use mrand_gpu, only: gauss3_gpu, rand1_gpu
+ use mder_wavefx, only: natom, nhe3
+ use mcuda_globals, only: rotamol
+ use mderananum_split, only: k_derananum_he4_t, k_derananum_resto_float2_t, k_derananum_join_t
+ use mcuda_globals, only: opot, ratio, ncmtras, dtau, etrial, dhcm, hb2m, brot
+ use mcuda_globals, only: nhe4, ngatom, impureza
+ use md_uhex4, only: impurmol
+ use mccuerpo, only: ccuerpo
+ use mHe_dihydrogen, only: He_dihydrogen_hehe, He_dihydrogen_dispersion, &
+                            He_dihydrogen_induccion
+
+ implicit none
+ integer, private, parameter :: i4 = selected_int_kind(9)
+ integer, private, parameter :: i8 = selected_int_kind(15)
+ integer, private, parameter :: r8 = selected_real_kind(15,9)
+ include 'param_atoms_bh_freeform.h'
+
+ real(kind=r8), private, parameter :: rmax_h=20.0_r8
+ integer(kind=i4), private, parameter :: nhr_h=2000
+ real(kind=r8), private, parameter :: dhr_h=rmax_h/nhr_h
+ real(kind=r8), private, parameter :: cmax_h=6.0_r8
+ integer(kind=i4), private, parameter :: nhc_h=60
+ real(kind=r8), private, parameter :: dhc_h=cmax_h/nhc_h
+ real(kind=r8), private, parameter :: smax_h=6.0_r8
+ integer(kind=i4), private, parameter :: nhs_h=60
+ real(kind=r8), private, parameter :: dhs_h=smax_h/nhs_h
+ real(kind=r8), private, parameter :: inv_dhr_h=1.0_r8/dhr_h
+ real(kind=r8), private, parameter :: inv_dhc_h=1.0_r8/dhc_h
+ real(kind=r8), private, parameter :: inv_dhs_h=1.0_r8/dhs_h
+
+ real(kind=r8), device, allocatable :: h44_p(:), h33_p(:), h43_p(:)
+ real(kind=r8), device, allocatable :: hi4_p(:), hi3_p(:), hia_p(:)
+ real(kind=r8), device, allocatable :: hbhe4_p(:,:), hbhe3_p(:,:), hbhe_p(:,:)
+ real(kind=r8), device, allocatable :: hybhe4_p(:,:), hybhe3_p(:,:), hybhe_p(:,:)
+
+ integer(kind=i4), device :: nw_actual
+
+ type(vec3), device, allocatable :: atom_p(:,:), sprop_p(:,:), dwf_p(:,:)
+ real(kind=r8), device, allocatable :: dphi_p(:,:)
+ real(kind=r8), device, allocatable :: wf_p(:)
+ real(kind=r8), device, allocatable :: kin_p(:), eimp_p(:), erot_p(:), pot_p(:), ene_p(:)
+ real(kind=r8), device, allocatable :: eold_p(:), wfold_p(:)
+ integer(kind=i8), device, allocatable :: irn_p(:)
+ integer(kind=i4), device, allocatable :: nsons_p(:)
+ logical, device, allocatable :: activo_p(:)
+
+ real(kind=r8), device, allocatable :: wfhe4_s(:)
+ type(vec3), device, allocatable :: d1wfhe4_s(:,:)
+ real(kind=r8), device, allocatable :: d2wfhe4_s(:,:)
+ real(kind=r8), device, allocatable :: wfm_s(:), wfx_s(:)
+ type(vec3), device, allocatable :: d1wfm_s(:,:)
+ real(kind=r8), device, allocatable :: d2wfm_s(:,:)
+ type(vec3), device, allocatable :: d1wfx_s(:,:)
+ real(kind=r8), device, allocatable :: d2wfx_s(:,:)
+ real(kind=r8), device, allocatable :: d1zwfx_s(:,:), d2zwfx_s(:)
+
+ integer(kind=i4), save :: nmax_g = 0
+ logical, save :: grafo_listo = .false.
+ integer(kind=cuda_stream_kind), save :: stream_a, stream_b, stream_c
+ type(cudaEvent), save :: ev_fork1, ev_join1, ev_fork2, ev_join2
+ type(cudaEvent), save :: ev_resto1, ev_resto2
+ type(cudaGraph), save :: pipeline_graph
+ type(cudaGraphExec), save :: pipeline_graph_exec
+
+contains
+
+! Reserva la memoria de la GPU y captura el grafo CUDA del paso DMC (una sola vez).
+attributes(host) subroutine inicializa_pipeline(nmax)
+  integer(kind=i4), intent(in) :: nmax
+  integer(kind=i4) :: threads, blocks, istat
+  integer(kind=i4) :: threads_vpot, blocks_vpot
+
+   if (grafo_listo) return
+   nmax_g = nmax
+
+   istat = cudaDeviceSetLimit(cudaLimitMallocHeapSize, 512_8*1024_8*1024_8)
+   if (istat .ne. 0) write(*,'(a,i0,a,a)') 'ERROR cudaDeviceSetLimit istat=', istat, ' : ', trim(cudaGetErrorString(istat))
+
+   allocate(atom_p(nmax,natom), sprop_p(nmax,3), dwf_p(nmax,natom))
+   allocate(dphi_p(nmax,2))
+   allocate(wf_p(nmax))
+   allocate(kin_p(nmax), eimp_p(nmax), erot_p(nmax), pot_p(nmax), ene_p(nmax))
+   allocate(eold_p(nmax), wfold_p(nmax))
+   allocate(irn_p(nmax))
+   allocate(nsons_p(nmax))
+   allocate(activo_p(nmax))
+
+   allocate(wfhe4_s(nmax), d1wfhe4_s(nmax,nhe4), d2wfhe4_s(nmax,nhe4))
+   allocate(wfm_s(nmax), wfx_s(nmax))
+   allocate(d1wfm_s(nmax,ngatom), d2wfm_s(nmax,ngatom))
+   allocate(d1wfx_s(nmax,natom), d2wfx_s(nmax,natom))
+   allocate(d1zwfx_s(nmax,2), d2zwfx_s(nmax))
+
+   allocate(h44_p(nhr_h), h33_p(nhr_h), h43_p(nhr_h))
+   allocate(hi4_p(nhr_h), hi3_p(nhr_h), hia_p(nhr_h))
+   allocate(hbhe4_p(-nhc_h:nhc_h,nhs_h), hbhe3_p(-nhc_h:nhc_h,nhs_h), hbhe_p(-nhc_h:nhc_h,nhs_h))
+   allocate(hybhe4_p(-nhc_h:nhc_h,-nhs_h:nhs_h), hybhe3_p(-nhc_h:nhc_h,-nhs_h:nhs_h), hybhe_p(-nhc_h:nhc_h,-nhs_h:nhs_h))
+   call resetea_histogramas_gpu
+
+   istat = cudaStreamCreateWithFlags(stream_a, cudaStreamNonBlocking)
+   istat = cudaStreamCreateWithFlags(stream_b, cudaStreamNonBlocking)
+   istat = cudaStreamCreateWithFlags(stream_c, cudaStreamNonBlocking)
+   istat = cudaEventCreateWithFlags(ev_fork1, cudaEventDisableTiming)
+   istat = cudaEventCreateWithFlags(ev_join1, cudaEventDisableTiming)
+   istat = cudaEventCreateWithFlags(ev_fork2, cudaEventDisableTiming)
+   istat = cudaEventCreateWithFlags(ev_join2, cudaEventDisableTiming)
+   istat = cudaEventCreateWithFlags(ev_resto1, cudaEventDisableTiming)
+   istat = cudaEventCreateWithFlags(ev_resto2, cudaEventDisableTiming)
+
+   threads = 32
+   blocks = (nmax + threads - 1) / threads
+
+   threads_vpot = 96
+   blocks_vpot = (nmax + 32 - 1) / 32
+
+   istat = cudaStreamBeginCapture(stream_a, cudaStreamCaptureModeGlobal)
+
+   call k_difusion_media_deriva<<<blocks,threads,0,stream_a>>>(nmax, atom_p, sprop_p, &
+                  dwf_p, dphi_p, wf_p, ene_p, eold_p, wfold_p, irn_p, nsons_p)
+
+   istat = cudaEventRecord(ev_fork1, stream_a)
+   istat = cudaStreamWaitEvent(stream_b, ev_fork1, 0)
+   istat = cudaStreamWaitEvent(stream_c, ev_fork1, 0)
+   call k_derananum_he4_t<<<blocks,threads,0,stream_a>>>(nmax, nw_actual, atom_p, wfhe4_s, d1wfhe4_s, d2wfhe4_s)
+   call k_derananum_resto_float2_t<<<blocks,threads,0,stream_c>>>(nmax, nw_actual, atom_p, sprop_p, &
+                  wfm_s, wfx_s, d1wfm_s, d2wfm_s, &
+                  d1wfx_s, d2wfx_s, d1zwfx_s, d2zwfx_s)
+   call k_vpot_3warp_t<<<blocks_vpot,threads_vpot,0,stream_b>>>(nmax, atom_p, sprop_p, pot_p)
+   istat = cudaEventRecord(ev_resto1, stream_c)
+   istat = cudaStreamWaitEvent(stream_a, ev_resto1, 0)
+   call k_derananum_join_t<<<blocks,threads,0,stream_a>>>(nmax, nw_actual, &
+                  wfhe4_s, d1wfhe4_s, d2wfhe4_s, &
+                  wfm_s, wfx_s, d1wfm_s, d2wfm_s, &
+                  d1wfx_s, d2wfx_s, d1zwfx_s, d2zwfx_s, &
+                  wf_p, kin_p, eimp_p, erot_p, dwf_p, dphi_p)
+   istat = cudaEventRecord(ev_join1, stream_b)
+   istat = cudaStreamWaitEvent(stream_a, ev_join1, 0)
+
+   call k_test_segunda_deriva<<<blocks,threads,0,stream_a>>>(nmax, wf_p, wfold_p, kin_p, pot_p, ene_p, &
+                  atom_p, sprop_p, dwf_p, dphi_p, activo_p)
+
+   istat = cudaEventRecord(ev_fork2, stream_a)
+   istat = cudaStreamWaitEvent(stream_b, ev_fork2, 0)
+   istat = cudaStreamWaitEvent(stream_c, ev_fork2, 0)
+   call k_derananum_he4_t<<<blocks,threads,0,stream_a>>>(nmax, nw_actual, atom_p, wfhe4_s, d1wfhe4_s, d2wfhe4_s)
+   call k_derananum_resto_float2_t<<<blocks,threads,0,stream_c>>>(nmax, nw_actual, atom_p, sprop_p, &
+                  wfm_s, wfx_s, d1wfm_s, d2wfm_s, &
+                  d1wfx_s, d2wfx_s, d1zwfx_s, d2zwfx_s)
+   call k_vpot_3warp_t<<<blocks_vpot,threads_vpot,0,stream_b>>>(nmax, atom_p, sprop_p, pot_p)
+   istat = cudaEventRecord(ev_resto2, stream_c)
+   istat = cudaStreamWaitEvent(stream_a, ev_resto2, 0)
+   call k_derananum_join_t<<<blocks,threads,0,stream_a>>>(nmax, nw_actual, &
+                  wfhe4_s, d1wfhe4_s, d2wfhe4_s, &
+                  wfm_s, wfx_s, d1wfm_s, d2wfm_s, &
+                  d1wfx_s, d2wfx_s, d1zwfx_s, d2zwfx_s, &
+                  wf_p, kin_p, eimp_p, erot_p, dwf_p, dphi_p)
+   istat = cudaEventRecord(ev_join2, stream_b)
+   istat = cudaStreamWaitEvent(stream_a, ev_join2, 0)
+
+   call k_ramificacion_histogramas<<<blocks,threads,0,stream_a>>>(nmax, wf_p, wfold_p, kin_p, pot_p, ene_p, activo_p, &
+                  eold_p, irn_p, nsons_p, atom_p, sprop_p, &
+                  h44_p, h33_p, h43_p, hi4_p, hi3_p, hia_p, &
+                  hbhe4_p, hbhe3_p, hbhe_p, hybhe4_p, hybhe3_p, hybhe_p)
+
+   istat = cudaStreamEndCapture(stream_a, pipeline_graph)
+   if (istat .ne. 0) write(*,'(a,i0,a,a)') 'ERROR cudaStreamEndCapture istat=', istat, ' : ', trim(cudaGetErrorString(istat))
+   istat = cudaGraphInstantiate(pipeline_graph_exec, pipeline_graph, 0_8)
+   if (istat .ne. 0) write(*,'(a,i0,a,a)') 'ERROR cudaGraphInstantiate istat=', istat, ' : ', trim(cudaGetErrorString(istat))
+
+   grafo_listo = .true.
+end subroutine inicializa_pipeline
+
+! Ejecuta el grafo de un paso DMC para nwpaso_actual walkers y espera a que termine.
+attributes(host) subroutine lanza_pipeline(nwpaso_actual)
+  integer(kind=i4), intent(in) :: nwpaso_actual
+  integer(kind=i4) :: istat
+
+   nw_actual = nwpaso_actual
+   istat = cudaGraphLaunch(pipeline_graph_exec, stream_a)
+   if (istat .ne. 0) write(*,'(a,i0,a,a)') 'ERROR cudaGraphLaunch istat=', istat, ' : ', trim(cudaGetErrorString(istat))
+   istat = cudaStreamSynchronize(stream_a)
+   if (istat .ne. 0) write(*,'(a,i0,a,a)') 'ERROR cudaStreamSynchronize istat=', istat, ' : ', trim(cudaGetErrorString(istat))
+end subroutine lanza_pipeline
+
+! Pone a cero los histogramas de densidad de la GPU (al empezar cada bloque).
+attributes(host) subroutine resetea_histogramas_gpu
+   h44_p=0.0_r8; h33_p=0.0_r8; h43_p=0.0_r8
+   hi4_p=0.0_r8; hi3_p=0.0_r8; hia_p=0.0_r8
+   hbhe4_p=0.0_r8; hbhe3_p=0.0_r8; hbhe_p=0.0_r8
+   hybhe4_p=0.0_r8; hybhe3_p=0.0_r8; hybhe_p=0.0_r8
+end subroutine resetea_histogramas_gpu
+
+! Copia los histogramas de la GPU a los acumuladores de mdensidades (al acabar cada bloque).
+attributes(host) subroutine vuelca_histogramas_gpu
+ use mdensidades, only: densputblo_r, densputblo_c, densputblo_y
+  real(kind=r8) :: h44_h(nhr_h), h33_h(nhr_h), h43_h(nhr_h)
+  real(kind=r8) :: hi4_h(nhr_h), hi3_h(nhr_h), hia_h(nhr_h)
+  real(kind=r8) :: hbhe4_h(-nhc_h:nhc_h,nhs_h), hbhe3_h(-nhc_h:nhc_h,nhs_h), hbhe_h(-nhc_h:nhc_h,nhs_h)
+  real(kind=r8) :: hybhe4_h(-nhc_h:nhc_h,-nhs_h:nhs_h), hybhe3_h(-nhc_h:nhc_h,-nhs_h:nhs_h), hybhe_h(-nhc_h:nhc_h,-nhs_h:nhs_h)
+
+   h44_h=h44_p; h33_h=h33_p; h43_h=h43_p
+   hi4_h=hi4_p; hi3_h=hi3_p; hia_h=hia_p
+   hbhe4_h=hbhe4_p; hbhe3_h=hbhe3_p; hbhe_h=hbhe_p
+   hybhe4_h=hybhe4_p; hybhe3_h=hybhe3_p; hybhe_h=hybhe_p
+
+   call densputblo_r(1,h44_h); call densputblo_r(2,h33_h); call densputblo_r(3,h43_h)
+   call densputblo_r(4,hi4_h); call densputblo_r(5,hi3_h); call densputblo_r(6,hia_h)
+   call densputblo_c(7,hbhe4_h); call densputblo_c(8,hbhe3_h); call densputblo_c(9,hbhe_h)
+   call densputblo_y(10,hybhe4_h); call densputblo_y(11,hybhe3_h); call densputblo_y(12,hybhe_h)
+end subroutine vuelca_histogramas_gpu
+
+! Kernel: salto gaussiano y primera mitad de la deriva con la fuerza vieja (traslacion y rotacion); guarda eold y wfold.
+attributes(global) subroutine k_difusion_media_deriva(nmax, atom, sprop, dwf, dphi, &
+                                        wf, ene, eold, wfold, irn, nsons)
+  integer(kind=i4), value :: nmax
+  type(vec3), device, intent (inout) :: atom(nmax,natom)
+  type(vec3), device, intent (inout) :: sprop(nmax,3)
+  type(vec3), device, intent (in) :: dwf(nmax,natom)
+  real(kind=r8), device, intent (in) :: dphi(nmax,2)
+  real(kind=r8), device, intent (in) :: wf(nmax), ene(nmax)
+  real(kind=r8), device, intent (out) :: eold(nmax), wfold(nmax)
+  integer(kind=i8), device, intent (inout) :: irn(nmax)
+  integer(kind=i4), device, intent (out) :: nsons(nmax)
+
+  type(vec3) :: rtemp, sprop_l(3)
+  real(kind=r8) :: gvar3(3)
+  real(kind=r8) :: phix1, phiy, phix2
+  real(kind=r8) :: sigma1_l, sigma2_l, sig1rot_l, sig2rot_l, sig1hrot_l, sig2hrot_l
+  integer(kind=i4) :: i, iatom
+  integer(kind=i8) :: irn_l
+
+   i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+   if (i <= nw_actual) then
+     nsons(i) = 0
+     eold(i) = ene(i)
+     wfold(i) = wf(i)
+     irn_l = irn(i)
+
+     do iatom = 1, ncmtras
+       call gauss3_gpu(irn_l, gvar3)
+       sigma1_l = sqrt(2.0_r8*hb2m(iatom)*dtau)
+       sigma2_l = 2.0_r8*hb2m(iatom)*dtau
+       rtemp%comp(:) = sigma1_l*gvar3(:)
+       rtemp%comp(:) = rtemp%comp(:) + 0.50_r8*sigma2_l*dwf(i,iatom)%comp(:)
+       atom(i,iatom)%comp(:) = atom(i,iatom)%comp(:) + rtemp%comp(:)
+     enddo
+
+     if (rotamol) then
+       sprop_l(1) = sprop(i,1)
+       sprop_l(2) = sprop(i,2)
+       sprop_l(3) = sprop(i,3)
+
+       call gauss3_gpu(irn_l, gvar3)
+       sig1rot_l  = sqrt(2.0_r8*brot*dtau)
+       sig2rot_l  = 2.0_r8*brot*dtau
+       sig1hrot_l = sqrt(brot*dtau)
+       sig2hrot_l = brot*dtau
+       phix1 = sig1hrot_l*gvar3(1) + 0.50_r8*sig2hrot_l*dphi(i,1)
+       phiy  = sig1rot_l *gvar3(2) + 0.50_r8*sig2rot_l *dphi(i,2)
+       phix2 = sig1hrot_l*gvar3(3) + 0.50_r8*sig2hrot_l*dphi(i,1)
+       call rota(1, phix1, sprop_l)
+       call rota(2, phiy,  sprop_l)
+       call rota(1, phix2, sprop_l)
+
+       sprop(i,1) = sprop_l(1)
+       sprop(i,2) = sprop_l(2)
+       sprop(i,3) = sprop_l(3)
+     endif
+
+     irn(i) = irn_l
+   endif
+end subroutine k_difusion_media_deriva
+
+! Kernel: energia potencial de cada walker; cada bloque usa 3 warps, uno por termino (He-He, dispersion, induccion).
+attributes(global) subroutine k_vpot_3warp_t(nmax, atom, sprop, pot)
+  integer(kind=i4), value :: nmax
+  type(vec3), device, intent (in) :: atom(nmax,natom)
+  type(vec3), device, intent (in) :: sprop(nmax,3)
+  real(kind=r8), device, intent (out) :: pot(nmax)
+
+  real(kind=r8), shared :: hehe_s(32), disp_s(32), ind_s(32)
+  type(vec3) :: atom_l(64), sprop_l(3)
+  real(kind=r8) :: rhe(3*natms)
+  real(kind=r8) :: energy1, energy2, energy3
+  real(kind=r8) :: r_dih(3,2), orHH(3,1)
+  integer(kind=i4) :: tid, warp_id, lane, i, iatom
+
+   tid = threadIdx%x
+   warp_id = (tid-1) / 32
+   lane = mod(tid-1, 32) + 1
+   i = (blockIdx%x-1)*32 + lane
+
+   if (i <= nw_actual) then
+     do iatom = 1, natom
+       atom_l(iatom) = atom(i,iatom)
+     enddo
+     sprop_l(1) = sprop(i,1)
+     sprop_l(2) = sprop(i,2)
+     sprop_l(3) = sprop(i,3)
+
+     if (opot == 4) then
+       call ccuerpo(atom_l(1:natom), sprop_l, rhe(1:3*ngatom))
+
+       if (warp_id == 0) then
+         call He_dihydrogen_hehe(ngatom, rhe(1:3*ngatom), energy1)
+         hehe_s(lane) = energy1
+       else if (warp_id == 1) then
+         orHH = 0.0_r8
+         orHH(3,1) = -2.0_r8*dhcm
+         call He_dihydrogen_dispersion(ngatom, orHH, &
+                                        rhe(1:3*ngatom), energy2)
+         disp_s(lane) = energy2
+       else
+         r_dih = 0.0_r8
+         r_dih(3,1) =  dhcm
+         r_dih(3,2) = -dhcm
+         orHH = 0.0_r8
+         orHH(3,1) = -2.0_r8*dhcm
+         call He_dihydrogen_induccion(ngatom, r_dih, orHH, &
+                                       rhe(1:3*ngatom), energy3)
+         ind_s(lane) = energy3
+       endif
+     endif
+   endif
+
+   call syncthreads()
+
+   if (warp_id == 0 .and. i <= nw_actual) then
+     pot(i) = hehe_s(lane) + disp_s(lane) + ind_s(lane)
+   endif
+end subroutine k_vpot_3warp_t
+
+! Kernel: energia local, test de (wf/wfold)**2 y segunda mitad de la deriva con la fuerza nueva.
+attributes(global) subroutine k_test_segunda_deriva(nmax, wf, wfold, kin, pot, ene, &
+                                         atom, sprop, dwf, dphi, activo)
+  integer(kind=i4), value :: nmax
+  real(kind=r8), device, intent (in) :: wf(nmax), wfold(nmax), kin(nmax), pot(nmax)
+  real(kind=r8), device, intent (out) :: ene(nmax)
+  type(vec3), device, intent (inout) :: atom(nmax,natom)
+  type(vec3), device, intent (inout) :: sprop(nmax,3)
+  type(vec3), device, intent (in) :: dwf(nmax,natom)
+  real(kind=r8), device, intent (in) :: dphi(nmax,2)
+  logical, device, intent (out) :: activo(nmax)
+
+  real(kind=r8) :: wftest
+  logical :: activo_l
+  type(vec3) :: sprop_l(3)
+  real(kind=r8) :: sigma2_l, sig2rot_l, sig2hrot_l
+  real(kind=r8) :: phix1, phiy, phix2
+  integer(kind=i4) :: i, iatom
+
+   i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+   if (i <= nw_actual) then
+     ene(i) = kin(i) + pot(i)
+     wftest = (wf(i)/wfold(i))**2
+     activo_l = (wftest .ge. ratio)
+     activo(i) = activo_l
+
+     if (activo_l) then
+       do iatom = 1, ncmtras
+         sigma2_l = 2.0_r8*hb2m(iatom)*dtau
+         atom(i,iatom)%comp(:) = atom(i,iatom)%comp(:) + 0.50_r8*sigma2_l*dwf(i,iatom)%comp(:)
+       enddo
+       if (rotamol) then
+         sprop_l(1) = sprop(i,1)
+         sprop_l(2) = sprop(i,2)
+         sprop_l(3) = sprop(i,3)
+
+         sig2rot_l  = 2.0_r8*brot*dtau
+         sig2hrot_l = brot*dtau
+         phix1 = 0.50_r8*sig2hrot_l*dphi(i,1)
+         phiy  = 0.50_r8*sig2rot_l *dphi(i,2)
+         phix2 = 0.50_r8*sig2hrot_l*dphi(i,1)
+         call rota(1, phix1, sprop_l)
+         call rota(2, phiy,  sprop_l)
+         call rota(1, phix2, sprop_l)
+
+         sprop(i,1) = sprop_l(1)
+         sprop(i,2) = sprop_l(2)
+         sprop(i,3) = sprop_l(3)
+       endif
+     endif
+   endif
+end subroutine k_test_segunda_deriva
+
+! Kernel: energia local, test de (wf/wfold)**2, numero de copias (nsons) y acumulacion de los histogramas.
+attributes(global) subroutine k_ramificacion_histogramas(nmax, wf, wfold, kin, pot, ene, activo, &
+                    eold, irn, nsons, atom, sprop, &
+                    h44, h33, h43, hi4, hi3, hia, &
+                    hbhe4, hbhe3, hbhe, hybhe4, hybhe3, hybhe)
+  integer(kind=i4), value :: nmax
+  real(kind=r8), device, intent (in) :: wf(nmax), wfold(nmax), kin(nmax), pot(nmax)
+  real(kind=r8), device, intent (out) :: ene(nmax)
+  logical, device, intent (in) :: activo(nmax)
+  real(kind=r8), device, intent (in) :: eold(nmax)
+  integer(kind=i8), device, intent (inout) :: irn(nmax)
+  integer(kind=i4), device, intent (inout) :: nsons(nmax)
+  type(vec3), device, intent (in) :: atom(nmax,natom)
+  type(vec3), device, intent (in) :: sprop(nmax,3)
+  real(kind=r8), device :: h44(nhr_h), h33(nhr_h), h43(nhr_h)
+  real(kind=r8), device :: hi4(nhr_h), hi3(nhr_h), hia(nhr_h)
+  real(kind=r8), device :: hbhe4(-nhc_h:nhc_h,nhs_h), hbhe3(-nhc_h:nhc_h,nhs_h), hbhe(-nhc_h:nhc_h,nhs_h)
+  real(kind=r8), device :: hybhe4(-nhc_h:nhc_h,-nhs_h:nhs_h), hybhe3(-nhc_h:nhc_h,-nhs_h:nhs_h), hybhe(-nhc_h:nhc_h,-nhs_h:nhs_h)
+
+  real(kind=r8) :: wftest, gb, rn
+  logical :: activo_l
+  integer(kind=i8) :: irn_l
+  integer(kind=i4) :: nsons_l
+  type(vec3) :: atom_l(64), sprop_l(3), rtemp
+  real(kind=r8) :: rhe(3*64)
+  real(kind=r8) :: rij, cth, sth, inv_sth, dnor, inv_dnor, cval, sval, w, dummy
+  integer(kind=i4) :: i, iatom, jatom, izatom, ihr, ihc, ihs
+
+   i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+   if (i <= nw_actual) then
+     ene(i) = kin(i) + pot(i)
+     activo_l = activo(i)
+     if (activo_l) then
+       wftest = (wf(i)/wfold(i))**2
+       activo_l = (wftest .ge. ratio)
+     endif
+
+     nsons_l = nsons(i)
+     if (activo_l) then
+       gb = exp(-(0.50_r8*(eold(i)+ene(i))-etrial)*dtau)
+       irn_l = irn(i)
+       call rand1_gpu(rn, irn_l)
+       irn(i) = irn_l
+       nsons_l = int(gb+rn)
+       if (nsons_l .gt. 10) nsons_l = 0
+     endif
+     nsons(i) = nsons_l
+
+     if (nsons_l > 0) then
+       w = real(nsons_l, r8)
+
+       do iatom = 1, natom
+         atom_l(iatom) = atom(i,iatom)
+       enddo
+       sprop_l(1) = sprop(i,1); sprop_l(2) = sprop(i,2); sprop_l(3) = sprop(i,3)
+
+       do iatom=1,nhe4-1
+         do jatom=iatom+1,nhe4
+           rtemp%comp = atom_l(iatom)%comp - atom_l(jatom)%comp
+           rij = sqrt(dot_product(rtemp%comp,rtemp%comp))
+           ihr = int(rij*inv_dhr_h)+1; ihr = min(ihr,nhr_h)
+           dummy = atomicadd(h44(ihr), w)
+         enddo
+       enddo
+
+       do iatom=nhe4+1,nhe4+nhe3
+         do jatom=iatom+1,nhe4+nhe3
+           rtemp%comp = atom_l(iatom)%comp - atom_l(jatom)%comp
+           rij = sqrt(dot_product(rtemp%comp,rtemp%comp))
+           ihr = int(rij*inv_dhr_h)+1; ihr = min(ihr,nhr_h)
+           dummy = atomicadd(h33(ihr), w)
+         enddo
+       enddo
+
+       do iatom=1,nhe4
+         do jatom=nhe4+1,nhe4+nhe3
+           rtemp%comp = atom_l(iatom)%comp - atom_l(jatom)%comp
+           rij = sqrt(dot_product(rtemp%comp,rtemp%comp))
+           ihr = int(rij*inv_dhr_h)+1; ihr = min(ihr,nhr_h)
+           dummy = atomicadd(h43(ihr), w)
+         enddo
+       enddo
+
+       if (impureza) then
+         if (impurmol) then
+           dnor = sqrt(dot_product(sprop_l(3)%comp, sprop_l(3)%comp))
+           inv_dnor = 1.0_r8/dnor
+           call ccuerpo(atom_l(1:natom), sprop_l, rhe(1:3*ngatom))
+           izatom = 3
+         endif
+
+         do iatom=1,nhe4
+           rtemp%comp = atom_l(iatom)%comp - atom_l(natom)%comp
+           rij = sqrt(dot_product(rtemp%comp,rtemp%comp))
+           ihr = int(rij*inv_dhr_h)+1; ihr = min(ihr,nhr_h)
+           dummy = atomicadd(hi4(ihr), w)
+           dummy = atomicadd(hia(ihr), w)
+           if (impurmol) then
+             cval = dot_product(rtemp%comp, sprop_l(3)%comp)*inv_dnor
+             cth = cval/rij; sth = sqrt(1.0_r8-cth**2); sval = rij*sth
+             inv_sth = 1.0_r8/sth
+             if (cval.gt.0.0_r8) then
+               ihc = int(cval*inv_dhc_h)+1; ihc = min(ihc,nhc_h)
+             else
+               ihc = int(cval*inv_dhc_h)-1; ihc = max(ihc,-nhc_h)
+             endif
+             ihs = int(sval*inv_dhs_h)+1; ihs = min(ihs,nhs_h)
+             dummy = atomicadd(hbhe4(ihc,ihs), w*inv_sth)
+             dummy = atomicadd(hbhe(ihc,ihs), w*inv_sth)
+             if (rhe(izatom-1).lt.0.0_r8) then
+               ihs = int(-sval*inv_dhs_h)-1; ihs = max(ihs,-nhs_h)
+             endif
+             dummy = atomicadd(hybhe4(ihc,ihs), w*inv_sth)
+             dummy = atomicadd(hybhe(ihc,ihs), w*inv_sth)
+             izatom = izatom+3
+           endif
+         enddo
+
+         do iatom=nhe4+1,nhe4+nhe3
+           rtemp%comp = atom_l(iatom)%comp - atom_l(natom)%comp
+           rij = sqrt(dot_product(rtemp%comp,rtemp%comp))
+           ihr = int(rij*inv_dhr_h)+1; ihr = min(ihr,nhr_h)
+           dummy = atomicadd(hi3(ihr), w)
+           dummy = atomicadd(hia(ihr), w)
+           if (impurmol) then
+             cval = dot_product(rtemp%comp, sprop_l(3)%comp)*inv_dnor
+             cth = cval/rij; sth = sqrt(1.0_r8-cth**2); sval = rij*sth
+             inv_sth = 1.0_r8/sth
+             if (cval.gt.0.0_r8) then
+               ihc = int(cval*inv_dhc_h)+1; ihc = min(ihc,nhc_h)
+             else
+               ihc = int(cval*inv_dhc_h)-1; ihc = max(ihc,-nhc_h)
+             endif
+             ihs = int(sval*inv_dhs_h)+1; ihs = min(ihs,nhs_h)
+             dummy = atomicadd(hbhe3(ihc,ihs), w*inv_sth)
+             dummy = atomicadd(hbhe(ihc,ihs), w*inv_sth)
+             if (rhe(izatom-1).lt.0.0_r8) then
+               ihs = int(-sval*inv_dhs_h)-1; ihs = max(ihs,-nhs_h)
+             endif
+             dummy = atomicadd(hybhe3(ihc,ihs), w*inv_sth)
+             dummy = atomicadd(hybhe(ihc,ihs), w*inv_sth)
+             izatom = izatom+3
+           endif
+         enddo
+       endif
+     endif
+   endif
+end subroutine k_ramificacion_histogramas
+
+end module mdmc2_pipeline
