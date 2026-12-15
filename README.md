@@ -1,138 +1,136 @@
-# Simulaciones
+# Simulación DMC de gotas de helio en GPU
 
-> Código original de simulación DMC (CPU) desarrollado por **Antonio Sarsa**
-> (Universidad de Córdoba). Adaptación y aceleración en GPU con CUDA Fortran
-> realizada por **Blanca Romero Rodríguez** como Trabajo Fin de Grado en la
-> Universidad de Almería. Ver [Créditos](#créditos).
-## Qué es DMC
+Este repositorio contiene un simulador *Diffusion Monte Carlo* (DMC) para gotas de
+helio con una impureza molecular dentro. El programa original, escrito en Fortran para
+CPU, es de Antonio Sarsa (Universidad de Córdoba). En mi Trabajo Fin de Grado, en la
+Universidad de Almería, lo he adaptado a CUDA Fortran para que los cálculos más
+pesados se hagan en una tarjeta gráfica NVIDIA.
 
-DMC (*Diffusion Monte Carlo*) es un método de simulación cuántica: se hace evolucionar
-una población de miles de copias ("*walkers*") de un sistema de partículas de helio con
-una impureza molecular en su interior, hasta que la población converge a la
-configuración de **mínima energía** del sistema — el estado fundamental. Cada *walker*
-representa una posible disposición espacial de los átomos, y en cada paso se calculan
-su energía cinética y potencial, se decide aleatoriamente si "sobrevive" o se ramifica
-según esa energía, y se repite miles de veces hasta que el conjunto de la población
-converge. Es un cálculo con mucho paralelismo natural entre *walkers* — de ahí el
-interés de acelerarlo con GPU.
+## Qué hace el programa
 
-Este repositorio recoge el trabajo de portar ese simulador, desarrollado
-originalmente para CPU por Antonio Sarsa, a CUDA Fortran para acelerarlo con
-GPUs NVIDIA.
-El histórico completo del desarrollo,fase a fase, está en las ramas `fase0-compilación`
-a `fase4-pruebas`; esta rama (`main`) contiene solo las dos versiones finales, 
-listas para compilar y ejecutar.
+El DMC sirve para calcular el estado fundamental de un sistema cuántico, es decir, el de
+mínima energía. Para ello se simulan a la vez miles de copias del sistema, llamadas
+*walkers*. Cada una es una posible colocación de los átomos. En cada paso, los átomos de
+cada *walker* se mueven un poco, se calcula su energía y, según el resultado, ese
+*walker* desaparece, sigue igual o se duplica. Tras muchos pasos, la población acaba
+representando el estado fundamental.
 
-## Diagramas interactivos
+Dentro de un paso, los *walkers* no dependen unos de otros, así que se pueden calcular
+todos a la vez. Por eso el problema encaja tan bien en una GPU.
 
-- **Árbol de llamadas de `dmc2`** (`main`, `docs-kernels/`): para cada método, dónde está
-  en `dmc-cpu/` y en `dmc-hibrido/` (versión acelerada) y si se calcula en double, float o mixta:
-  [ver diagrama](https://htmlpreview.github.io/?https://raw.githubusercontent.com/BlancaRoRo/DMC/main/docs-kernels/dmc2-call-graph.html)
-- **Pipeline CPU↔GPU de un paso DMC** (`fase3-optimización`, con la fusión de fases
-  `k_fase_cd`/`k_fase_fgh` ya aplicada):
-  [ver diagrama](https://htmlpreview.github.io/?https://raw.githubusercontent.com/BlancaRoRo/DMC/fase3-optimizaci%C3%B3n/arquitectura-lanzamiento/fusion-fases-cd-fgh/pipeline-cpu-gpu.html)
+## Qué hay en cada carpeta
 
-## Las dos versiones
+| Carpeta | Contenido |
+|---|---|
+| `dmc-cpu/` | El programa original, solo para CPU. Se compila con `gfortran`. |
+| `dmc-hibrido-double/` | La versión para CPU y GPU, con los cálculos de la GPU en doble precisión. Se compila con `nvfortran`. |
+| `dmc-hibrido-float/` | Igual que la anterior, pero con la correlación helio-impureza de la función de onda en precisión simple. El resto sigue en doble. Se compila con `nvfortran`. |
+| `gui-visualizacion/` | Una interfaz web para preparar las simulaciones, lanzarlas y ver los resultados. |
+| `wavefhe3/` | Rutinas para GPU que no se usan en la simulación, sobre todo las de helio-3. Se guardan por si hacen falta más adelante. |
+| `docs-kernels/` | Un diagrama con las llamadas entre las funciones del programa. |
 
-- **`dmc-cpu/`**: el código **tal como se proporcionó inicialmente** (la versión
-  `Original`, sin portar a CUDA), compilado con `gfortran`.
-- **`dmc-hibrido/`**: la versión **final, tras la aceleración** con CUDA Fortran —
-  incluye todas las optimizaciones de GPU del proyecto.
+En las dos versiones híbridas, el código que se ejecuta en la gráfica está en la
+subcarpeta `gpu-hibrid/`, y los ficheros de entrada en `configuration/`.
 
-Ambas son solo código fuente + lo necesario para compilar y ejecutar (sin
-`.o`/`.mod`/binarios ni resultados de corridas anteriores).
+En esta rama, `main`, solo están las versiones finales. El desarrollo paso a paso se
+puede consultar en las ramas `fase0-compilación` a `fase4-pruebas`.
 
-Además, **`gui-visualizacion/`** contiene una interfaz web para configurar,
-compilar, ejecutar y ver los resultados de `dmc-hibrido` (ver más abajo).
+## Qué hace falta instalar
 
-## Requisitos
-
-- **`gfortran`** para `dmc-cpu/` (viene con cualquier distribución de GCC).
-- **`nvfortran`**, del **NVIDIA HPC SDK**, para `dmc-hibrido/` (no viene con GCC, hay
-  que instalar el SDK de NVIDIA aparte), además de un driver de NVIDIA compatible.
-- **`liblapack` y `libblas`** en las dos versiones: el ajuste por mínimos cuadrados del
-  potencial (`kpcoef.f`, llamado desde `mkp_heco.f90`) usa `dgemv`/`dgemm` de BLAS
-  directamente, y los `Makefile` de ambas enlazan con `-llapack -lblas`. En
-  Debian/Ubuntu:
-  ```bash
-  sudo apt install liblapack-dev libblas-dev
-  ```
-
-## `dmc-cpu/`
-
-El código proporcionado inicialmente, compilado con `gfortran`, **con el fix de `Vap`
-ya aplicado** en `bh_heh2m.f`: en el potencial He-He (`Vp_hehe`), la variable `Vap` no
-se inicializaba fuera de la ventana `[xx1_HeHe, xx2_HeHe]`, quedando con lo que hubiera
-en memoria en ese momento (ver `V_hehe_Vp_hehe.md` en `fase3-optimización`, Sec. 5). El
-fix recupera la intención original que ya sugería el propio código con un `!Vap=0.d0`
-comentado, sin tocar ninguna otra fórmula.
-
-Es el binario de referencia contra el que se ha verificado, en todo el proyecto, que
-la versión GPU da la misma física.
-
-**Para compilarlo hace falta `gfortran`** (viene con cualquier distribución de GCC,
-no requiere nada adicional de NVIDIA). El Makefile que usa es
-[`Makefile.serie`](dmc-cpu/Makefile.serie) (invocado por el propio script, no hace
-falta llamarlo a mano):
+Para cualquiera de las versiones se necesitan LAPACK y BLAS. En Debian o Ubuntu:
 
 ```bash
+sudo apt install liblapack-dev libblas-dev
+```
+
+Además, según la versión:
+
+- Para `dmc-cpu`, el compilador `gfortran`, que viene con GCC.
+- Para `dmc-hibrido-double` y `dmc-hibrido-float`, una GPU de NVIDIA con sus
+  controladores y el compilador `nvfortran`. Este último no viene con GCC: hay que
+  instalar el [NVIDIA HPC SDK](https://developer.nvidia.com/hpc-sdk), que es gratuito.
+
+Para saber si `nvfortran` está listo, ejecuta `which nvfortran`. Si no devuelve nada,
+falta instalarlo o añadir su carpeta `compilers/bin` al `PATH`.
+
+## Compilar y ejecutar
+
+### Versión de CPU
+
+```bash
+cd dmc-cpu
 ./compilar_gfortran.sh
 ./qmccluster < in.mcv
 ```
 
-Nótese el `<`: el programa lee la configuración por entrada estándar, no como
-argumento de línea de comandos (`./qmccluster in.mcv`, sin el `<`, no funciona).
+### Versiones con GPU
 
-## `dmc-hibrido/`
-
-El código híbrido final, con todas las optimizaciones GPU del proyecto ya integradas,
-recortado a solo las vías que de verdad hacen falta.
-
-Verificado bit a bit tras la limpieza: con `opcion=5`, la energía final coincide
-exactamente con la que daba el binario original (`hibrido_instrumentado`) con
-`opcion=7` antes de tocar nada (`-622.9201974824`).
-
-**Para compilarlo hace falta el compilador `nvfortran`**, distribuido dentro del
-**NVIDIA HPC SDK** (no viene con GCC, hay que instalar el SDK de NVIDIA aparte). Igual
-que `dmc-cpu`, se compila con `make` -- el [`Makefile`](dmc-hibrido/Makefile) refleja
-la dependencia real entre módulos (cada `.o` depende de los módulos que su fichero
-`use`), así que soporta compilación en paralelo (`make -j`):
+Los pasos son los mismos para las dos. Para usar la de precisión simple, cambia
+`dmc-hibrido-double` por `dmc-hibrido-float`.
 
 ```bash
+cd dmc-hibrido-double
+make clean
 make
-./qmccluster_pipeline < in.mcv
+cd configuration
+../qmccluster_pipeline < in.mcv
 ```
 
-(Mismo `<` que en `dmc-cpu`: la configuración se lee por entrada estándar.)
+Conviene hacer `make clean` la primera vez, porque el repositorio incluye ficheros ya
+compilados en otro ordenador.
 
-## `gui-visualizacion/`
+### Antes de lanzar una simulación
 
-Interfaz web (Python + Flask en el servidor, HTML/CSS/JavaScript y Plotly en el
-navegador) para configurar el `in.mcv` con un formulario validado, compilar y lanzar
-`dmc-hibrido`, seguir la ejecución en directo y visualizar sus resultados (nube 3D de
-*walkers*, histogramas radiales y angulares, energías y población por bloque).
+- No olvides el `<`. El programa lee la configuración por la entrada estándar, así que
+  sin él se queda esperando a que la escribas con el teclado. Y si pones `>` por error,
+  se borra el contenido de `in.mcv`.
+- Ejecuta el programa desde la carpeta donde están `in.mcv` y `heh2m.pot`. Ahí es donde
+  los busca y donde guarda los resultados.
+- Al terminar, el programa sobrescribe `conf.20.00.HH` con las posiciones finales de los
+  *walkers*. Si quieres conservar las iniciales, haz antes una copia.
 
-Por defecto usa `../dmc-hibrido` para compilar y ejecutar, y guarda cada ejecución en
-`gui-visualizacion/runs/`, así que funciona nada más clonar el repositorio:
+El tipo de cálculo se elige en la línea `opcion` de `in.mcv`. La opción 4 es el DMC en
+CPU y la 5 el DMC en GPU, que solo está en las versiones híbridas.
+
+## Interfaz web
+
+Si prefieres no editar `in.mcv` a mano, puedes usar la interfaz. Permite rellenar los
+parámetros en un formulario, compilar, lanzar la simulación, seguirla mientras avanza y
+ver los resultados en gráficas.
 
 ```bash
 cd gui-visualizacion
 python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
-./venv/bin/python3 app.py      # abrir http://127.0.0.1:5057
+./venv/bin/python3 app.py
 ```
 
-Los detalles (uso, pruebas y seguridad) están en
-[`gui-visualizacion/README.md`](gui-visualizacion/README.md).
+Después, abre <http://127.0.0.1:5057> en el navegador. Por defecto trabaja con
+`dmc-hibrido-double`; para usar la versión float, cambia las carpetas en Ajustes. El
+resto de detalles está en el [README de la interfaz](gui-visualizacion/README.md).
 
+## Para entender el código
+
+- [Descripción de la parte de GPU](dmc-hibrido-double/descripcion-gpu.md): qué variables
+  hay, qué hace cada fichero y cómo es un paso de la simulación, con diagramas.
+- [Árbol de llamadas de `dmc2`](https://htmlpreview.github.io/?https://raw.githubusercontent.com/BlancaRoRo/DMC/main/docs-kernels/dmc2-call-graph.html):
+  dónde está cada función en la versión de CPU y en la de GPU. Se hizo antes de separar
+  las versiones double y float, y por eso habla de una sola carpeta, `dmc-hibrido`.
+- [Esquema de un paso entre CPU y GPU](https://htmlpreview.github.io/?https://raw.githubusercontent.com/BlancaRoRo/DMC/fase3-optimizaci%C3%B3n/arquitectura-lanzamiento/fusion-fases-cd-fgh/pipeline-cpu-gpu.html):
+  es de la rama `fase3-optimización`, así que algunos nombres no coinciden con los
+  actuales.
+
+## Una corrección en el código original
+
+El código de `dmc-cpu` es el original, salvo por un cambio en `bh_heh2m.f`. En la
+función `Vp_hehe`, que calcula la derivada del potencial entre dos átomos de helio, la
+variable `Vap` se quedaba sin valor inicial para algunas distancias. Ahora empieza en
+cero.
 
 ## Créditos
 
-- **Código original de simulación (CPU):** Antonio Sarsa, Universidad de
-  Córdoba. Todo el código de `dmc-cpu/`, así como la física y los métodos
-  numéricos en los que se basa `dmc-hibrido/`, son obra suya.
-- **Adaptación a GPU:** Blanca Romero Rodríguez, Trabajo Fin de Grado,
-  Universidad de Almería (2026). Incluye el diseño e implementación del port
-  a CUDA Fortran, la comunicación CPU↔GPU, las optimizaciones de rendimiento,
-  la verificación frente a la versión CPU y la interfaz `gui-visualizacion/`.
-  
+- **Antonio Sarsa** (Universidad de Córdoba): programa original para CPU, con la física
+  y los métodos numéricos en los que se basa todo lo demás.
+- **Blanca Romero Rodríguez** (Universidad de Almería, 2026): adaptación a GPU,
+  optimización, comprobación de los resultados frente a la versión de CPU e interfaz
+  web, como Trabajo Fin de Grado.

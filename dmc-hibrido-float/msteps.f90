@@ -6,20 +6,14 @@ module msteps
  use mwavef
  use mrotaciones
  use mmcvpromedia
- ! pasodmc_gpu_pipeline (opcion=5, Opcion 1 de
- ! arquitectura-streams-kin-pot.md Parte 12-13): reparto de dmc2 en 7
- ! fases + CUDA Graph en horquilla para derananum/vpot, con
- ! k_split_seeds para repartir una semilla por walker (mismo mecanismo
- ! que mrandom.md) -- pasodmc original (arriba) no se toca.
  use mrand_gpu, only: k_split_seeds, rand1p_gpu
  use msync_gpu, only: sincroniza_constantes_gpu, sincroniza_etrial_gpu
  use cudafor
  use mdmc2_pipeline, only: inicializa_pipeline, lanza_pipeline,       &
 &                           atom_p, sprop_p,                          &
-&                           wf_p, wfhe4_p, wfhe3_p, wfm_p, wfx_p,     &
+&                           wf_p,                                     &
 &                           kin_p, eimp_p, erot_p, pot_p, ene_p,      &
 &                           dwf_p, dphi_p, irn_p, nsons_p
- ! instrumentacion de tiempos, solo en test-tiempos/ (ver mtiempos.f90)
  use mtiempos, only: i8t, tiempos_tic, tiempos_toc, tiempos_reset,          &
 &                     tiempos_escribe4,                                     &
 &                     t_hpsi, t_rota, t_random, t_dmc2call, t_pasodmc_body, &
@@ -76,7 +70,6 @@ contains
      wsim(nwfin)=wsim(nwpaso+iwalker)
    enddo
 
-
    nwnew=nwfin
    nwold=nwpaso
    egrow=etrial-log(nwnew/nwold)/dtau
@@ -94,23 +87,7 @@ contains
 
  end subroutine pasodmc
 
-! ---- pasodmc_gpu_pipeline (opcion=5): mismo algoritmo exacto que
-! pasodmc (empaqueta wsim -> SoA, corre en GPU, desempaqueta, reparte
-! poblacion segun nsons -- identico), pero el bucle secuencial
-! "do iwalker=1,nwpaso; call dmc2(wsim(iwalker),nsons)" se sustituye
-! por el grafo de 7 fases de mdmc2_pipeline (inicializa_pipeline/
-! lanza_pipeline), con derananum/vpot corriendo en paralelo dentro de
-! esas fases (arquitectura-streams-kin-pot.md Parte 12-13). Los arrays
-! SoA device son los persistentes de mdmc2_pipeline, dimensionados a
-! 2*nwalkers -- se usa solo la seccion 1:nwpaso en cada paso.
-!
-! irn_walkers: cada walker necesita su propio estado de aleatoriedad
-! persistente entre pasos (ver mrandom.md Parte 1) -- se guarda aqui,
-! local a esta subrutina con "save" (mismo patron que ivez/segrow de
-! pasodmc), en vez de anadir un campo nuevo a type(walker) en
-! mtipos.f90 (que usa TODO el codigo original, no solo esta via). Al
-! reordenarse/replicarse wsim(:) segun nsons, irn_walkers(:) se mueve
-! exactamente igual, en el mismo bucle. ----
+! Un paso DMC: sube los walkers a la GPU, lanza el grafo, los baja y reparte la poblacion.
  subroutine pasodmc_gpu_pipeline(nwpaso,egrow,wsim)
   integer(kind=i4), intent (inout) :: nwpaso
   real(kind=r8), intent (out) :: egrow
@@ -128,14 +105,6 @@ contains
   integer(kind=i4) :: threads, blocks
   integer(kind=i8t) :: tt0, tt0body
 
-  ! ---- SoA host, dimensionadas a nwpaso (varia paso a paso) -- mismo
-  ! patron que pasodmc_gpu, solo para empaquetar/desempaquetar wsim.
-  ! hb2m/b ya NO estan aqui -- son constantes fisicas (nunca cambian
-  ! durante la simulacion, ver aos-to-soa.md) que se empaquetan y
-  ! copian a device UNA SOLA VEZ, en el bloque ".not.iniciado" de mas
-  ! abajo, no en cada paso. wfhe4/wfhe3/wfm/wfx tampoco estan: nada las
-  ! lee nunca (ni otro kernel del pipeline ni el lado CPU), se
-  ! eliminaron del todo del round-trip -- ver ese mismo documento. ----
   type(vec3) :: atom_h(nwpaso,natom), sprop_h(nwpaso,3)
   real(kind=r8) :: wf_h(nwpaso)
   real(kind=r8) :: kin_h(nwpaso), eimp_h(nwpaso), erot_h(nwpaso), pot_h(nwpaso), ene_h(nwpaso)
@@ -143,13 +112,6 @@ contains
   real(kind=r8) :: dphi_h(nwpaso,2)
   integer(kind=i4) :: nsons(nwpaso)
 
-  ! ---- volcado forense pre-colapso (ver comparacion-final.md,
-  ! "prueba de recalculo en CPU pura"): justo antes de lanzar el grafo
-  ! (call lanza_pipeline), se guarda una copia de TODO lo que dmc2_hd
-  ! necesita para recalcular estos mismos walkers en el host, sin GPU.
-  ! Si tras procesar el paso resulta nwfin=0 (colapso), ese buffer
-  ! (el estado DE ENTRADA a ese paso, no el de salida) se escribe a
-  ! disco una sola vez -- es el snapshot que usa driver_replay.f90. ----
   type(vec3), save, allocatable :: dump_atom(:,:), dump_sprop(:,:), dump_dwf(:,:)
   real(kind=r8), save, allocatable :: dump_hb2m(:,:), dump_b(:), dump_dphi(:,:)
   real(kind=r8), save, allocatable :: dump_wf(:), dump_wfhe4(:), dump_wfhe3(:), dump_wfm(:), dump_wfx(:)
@@ -161,9 +123,6 @@ contains
 
    call tiempos_tic(tt0body)
 
-   ! ---- Fase 3: solo etrial cambia paso a paso -- las otras 24
-   ! constantes se sincronizan una sola vez, mas abajo, la primera vez
-   ! que se llama a esta subrutina (ver msync_gpu.cuf) ----
    call tiempos_tic(tt0)
    call sincroniza_etrial_gpu
    t_sync7=t_sync7+tiempos_toc(tt0)
@@ -180,12 +139,9 @@ contains
        irn_walkers = irn_walkers_d
      end block
      call inicializa_pipeline(2*nwalkers)
-     ! hb2m/b: constantes por atomo, se copian a la GPU en
-     ! sincroniza_constantes_gpu (msync_gpu.cuf), no aqui.
      iniciado = .true.
    endif
 
-   ! ---- empaquetar wsim(1:nwpaso) -> arrays SoA host ----
    call tiempos_tic(tt0)
    do iwalker = 1, nwpaso
      do iatom = 1, natom
@@ -204,21 +160,11 @@ contains
    call tiempos_tic(tt0)
    atom_p(1:nwpaso,:) = atom_h; sprop_p(1:nwpaso,:) = sprop_h
    wf_p(1:nwpaso) = wf_h
-   ! kin_p/pot_p: NO se copian a device (ver stall-.../aos-to-soa.md,
-   ! mismo caso ya resuelto para eimp/erot) -- ni k_difusion_media_deriva ni k_test_segunda_deriva
-   ! los reciben como argumento, y k_derananum_join_t/k_vpot_3warp_t
-   ! los sobrescriben con el valor fresco de ESTE paso antes de que
-   ! nadie los lea. kin_h/pot_h se mantienen empaquetados (arriba) solo
-   ! para el volcado forense de mas abajo, que si necesita el valor de
-   ! ENTRADA real.
    ene_p(1:nwpaso) = ene_h
    dwf_p(1:nwpaso,:) = dwf_h; dphi_p(1:nwpaso,:) = dphi_h
    irn_p(1:nwpaso) = irn_walkers(1:nwpaso)
    t_h2d7=t_h2d7+tiempos_toc(tt0)
 
-   ! ---- buffer forense: copia del estado de ENTRADA a este paso,
-   ! sobrescrito en cada llamada (solo el ultimo antes de un posible
-   ! colapso se llega a escribir a disco, ver mas abajo) ----
    if (.not. volcado_hecho) then
      if (allocated(dump_atom)) deallocate(dump_atom, dump_sprop, dump_hb2m, dump_b, &
          dump_wf, dump_wfhe4, dump_wfhe3, dump_wfm, dump_wfx, &
@@ -233,13 +179,6 @@ contains
      dump_kin = kin_h; dump_pot = pot_h; dump_ene = ene_h
      dump_dwf = dwf_h; dump_dphi = dphi_h; dump_irn = irn_walkers(1:nwpaso)
      dump_nwpaso = nwpaso
-     ! hb2m/b/wfhe4/wfhe3/wfm/wfx/eimp/erot: ya no llegan frescos por
-     ! _h (aos-to-soa.md -- hb2m/b se copian una sola vez, wfhe4/wfhe3/
-     ! wfm/wfx ya no viajan, eimp/erot solo se traen de vuelta, no se
-     ! empaquetan). driver_replay.f90/dmc2_hd no las necesita como
-     ! entrada (son salidas de derananum, no entradas -- mismo
-     ! razonamiento que la eliminacion en si), pero se guardan tal
-     ! cual estan en wsim para no romper el formato del volcado. ----
      do iwalker = 1, nwpaso
        dump_hb2m(iwalker,:) = wsim(iwalker)%hb2m(:)
        dump_b(iwalker)      = wsim(iwalker)%b
@@ -252,8 +191,6 @@ contains
      enddo
    endif
 
-   ! ---- lanzamiento del grafo de 7 fases (ya construido, solo se
-   ! actualiza nw_actual y se relanza) ----
    call tiempos_tic(tt0)
    call lanza_pipeline(nwpaso)
    t_kernel7=t_kernel7+tiempos_toc(tt0)
@@ -268,7 +205,6 @@ contains
    irn_walkers(1:nwpaso) = irn_p(1:nwpaso)
    t_d2h7=t_d2h7+tiempos_toc(tt0)
 
-   ! ---- desempaquetar de vuelta en wsim(1:nwpaso) ----
    call tiempos_tic(tt0)
    do iwalker = 1, nwpaso
      do iatom = 1, natom
@@ -287,21 +223,6 @@ contains
    t_unpack7=t_unpack7+tiempos_toc(tt0)
 
    call tiempos_tic(tt0)
-   ! ---- reparticion/compactacion de la poblacion: MISMA logica que
-   ! pasodmc/pasodmc_gpu, con una correccion (ver comparacion-final.md,
-   ! "hallazgo: colapso de poblacion por semillas clonadas"): cada COPIA
-   ! nueva de un walker que se reproduce (isons=2..nsons) heredaba la
-   ! semilla irn LITERAL de su padre -- como irn determina todos los
-   ! sorteos futuros, dos clones con el mismo irn se mueven identicos
-   ! para siempre, sin decorrelar jamas. Con miles de pasos y
-   ! reproduccion constante, la poblacion entera acaba descendiendo de
-   ! una sola trayectoria aleatoria (confirmado: en el colapso del
-   ! bloque 97, los 1936 walkers compartian el MISMO irn, no eran 1936
-   ! muestras independientes). El walker que SIGUE existiendo (la
-   ! primera copia, indice nwfin) no es un clon nuevo, mantiene su
-   ! propio irn tal cual; solo las copias EXTRA (isons=2..nsons) se
-   ! decorrelan aqui con rand1p_gpu -- el mismo generador que ya usa
-   ! k_split_seeds para separar semillas, aplicado una vez por copia. ----
    nwfin=0
    nwrep=0
    do iwalker=1,nwpaso
@@ -314,11 +235,6 @@ contains
          if(nwpaso+nwrep.le.2*nwalkers) then
            wsim(nwpaso+nwrep)=wsim(iwalker)
            irn_walkers(nwpaso+nwrep)=irn_walkers(iwalker)
-           ! isons-1 aplicaciones: cada hermano de la misma reproduccion
-           ! (isons=2,3,4...) recibe un numero distinto de pasos de
-           ! rand1p_gpu, para que tambien se decorrelen ENTRE si, no
-           ! solo respecto al padre (mismo criterio que k_split_seeds:
-           ! aplicar rand1p k veces segun el indice)
            do idecorrela=1,isons-1
              call rand1p_gpu(rn_decorrela, irn_walkers(nwpaso+nwrep))
            enddo
@@ -335,19 +251,6 @@ contains
      irn_walkers(nwfin)=irn_walkers(nwpaso+iwalker)
    enddo
 
-   ! ---- colapso de poblacion (todos los walkers murieron este paso,
-   ! nwfin=0): con arrays de tamano fijo (2*nwalkers, Opcion B), a
-   ! diferencia de pasodmc_gpu (arrays locales dimensionados por
-   ! nwpaso, que con nwpaso=0 crashea alto y claro con un ALLOCATE
-   ! error), aqui no hay ningun array que falle al reservar -- sin
-   ! esta comprobacion, log(nwnew/nwold) con nwnew=0 da -Infinity, que
-   ! se propaga en silencio como NaN en los pasos siguientes (visto en
-   ! comparacion-final.md, colapso real de poblacion a partir del
-   ! bloque 97 con nwalkers=1000, semilla 11 -- fenomeno real de DMC,
-   ! no un fallo de fisica del pipeline: pasodmc_gpu con la MISMA
-   ! semilla/config falla en el mismo paso exacto, con el mismo
-   ! ALLOCATE error). Se detiene aqui, alto y claro, en vez de seguir
-   ! en silencio. ----
    if (nwfin .eq. 0) then
      write(*,'(a,i0)') 'ERROR pasodmc_gpu_pipeline: colapso de poblacion (nwfin=0) partiendo de nwpaso=', nwpaso
      write(*,*) 'Todos los walkers murieron en este paso DMC (nsons=0 para todos).'
@@ -464,7 +367,6 @@ contains
 
    if(nsons.gt.10) nsons=0
 
-
  end subroutine dmc2
 
  subroutine pasomet(w1)
@@ -477,7 +379,6 @@ contains
   real(kind=r8) :: wfxo
   integer (kind=i4) :: ipasodc
   integer (kind=i4) :: iatom,ic
-
 
    do ipasodc=1,npasosdc
      do iatom=1,ncmtras
